@@ -113,6 +113,8 @@ pub struct MainWindow {
     apply: HWND,
     undo: HWND,
     pub title_colour: COLORREF,
+    /// Which state light the icon on top shows now.
+    light_shown: Option<usize>,
 }
 
 /// What the window needs to know about the PC to offer choices.
@@ -445,7 +447,7 @@ impl MainWindow {
         pages[4].extend([report, refresh]);
 
         // Bottom bar.
-        let memory = b.label("", (24, BOTTOM + 14, 400, 20));
+        let memory = b.label("", (24, BOTTOM + 14, 430, 20));
         hints.push(memory);
         let apply = b.button(
             "Apply",
@@ -522,6 +524,7 @@ impl MainWindow {
             apply,
             undo,
             title_colour: GREY,
+            light_shown: None,
         };
         window.load(settings);
         window.show_page(0);
@@ -573,8 +576,35 @@ impl MainWindow {
         ]
     }
 
+    /// A screen or microphone that was chosen but is not there now stays in the list, so
+    /// applying other changes does not quietly replace the choice.
+    fn keep_missing_choices(&mut self, s: &Settings) {
+        if let Some(id) = &s.mic_device
+            && !self.mics.iter().any(|d| &d.id == id)
+        {
+            let name = "The chosen microphone (not plugged in now)".to_string();
+            self.mics.push(Device {
+                id: id.clone(),
+                name,
+            });
+        }
+        if let Some(device) = &s.screen
+            && !self.screens.iter().any(|x| &x.device == device)
+            && let Some(main) = self.screens.iter().find(|x| x.primary).cloned()
+        {
+            let name = "The chosen screen (not connected now)".to_string();
+            self.screens.push(Screen {
+                device: device.clone(),
+                name,
+                primary: false,
+                ..main
+            });
+        }
+    }
+
     /// Shows `settings` in the controls.
     pub fn load(&mut self, s: &Settings) {
+        self.keep_missing_choices(s);
         let screens: Vec<String> = self
             .screens
             .iter()
@@ -791,8 +821,19 @@ impl MainWindow {
             Light::Problem => AMBER,
         };
         let index = light as usize;
-        if let Some(icon) = self.icons[index] {
-            send(self.status_icon, STM_SETICON, icon.0 as usize, 0);
+        if self.light_shown != Some(index) {
+            self.light_shown = Some(index);
+            if let Some(icon) = self.icons[index] {
+                send(self.status_icon, STM_SETICON, icon.0 as usize, 0);
+            }
+            // The title's colour comes with the light.
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                    Some(self.status_title),
+                    None,
+                    true,
+                );
+            }
         }
         if ui::text(self.status_title) != title {
             ui::set_text(self.status_title, &title);
@@ -839,14 +880,11 @@ impl MainWindow {
             ui::set_text(self.pause, pause);
         }
         let (_, in_ram) = deskreplay::win::metrics::process_memory();
-        let memory = format!("DeskReplay is using {} of RAM.", size_text(in_ram));
-        if ui::text(self.memory) != memory {
-            ui::set_text(self.memory, &memory);
+        let mut memory = format!("DeskReplay is using {} of RAM.", size_text(in_ram));
+        if let Some(rate) = engine.pictures_per_second() {
+            memory.push_str(&format!("  New pictures: {rate} a second."));
         }
-        unsafe {
-            let _ =
-                windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.status_title), None, true);
-        }
+        ui::set_text(self.memory, &memory);
     }
 
     pub fn refresh_clips(&mut self, folder: &std::path::Path, select: Option<&std::path::Path>) {

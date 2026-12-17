@@ -67,6 +67,16 @@ impl Hotkey {
         self.key != 0
     }
 
+    /// Set, and safe to take from every other program: a letter or digit alone would stop
+    /// working everywhere else, but function keys and keys such as Pause are free to use.
+    pub fn is_usable(&self) -> bool {
+        let works_alone = matches!(
+            self.key,
+            VK_F1..=0x87 | 0x13 | 0x91 | 0x2D | 0x24 | 0x23 | 0x21 | 0x22 | 0x2C
+        );
+        self.is_set() && (self.ctrl || self.shift || self.alt || works_alone)
+    }
+
     /// Text such as "Ctrl+Shift+F10".
     pub fn text(&self) -> String {
         if !self.is_set() {
@@ -205,7 +215,8 @@ impl Settings {
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path)
             .ok()
-            .and_then(|text| serde_json::from_str::<Self>(&text).ok())
+            // Notepad and PowerShell may start the file with a byte-order mark.
+            .and_then(|text| serde_json::from_str::<Self>(text.trim_start_matches('\u{feff}')).ok())
             .unwrap_or_default()
             .corrected()
     }
@@ -309,6 +320,40 @@ mod tests {
         }
         .corrected();
         assert_eq!(s.keep_minutes, 5);
+    }
+
+    #[test]
+    fn plain_letters_need_ctrl_shift_or_alt_but_function_keys_do_not() {
+        let plain = |key| Hotkey {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            key,
+        };
+        assert!(
+            !plain(0x41).is_usable(),
+            "A alone would stop working everywhere else"
+        );
+        assert!(
+            Hotkey {
+                ctrl: true,
+                ..plain(0x41)
+            }
+            .is_usable()
+        );
+        assert!(plain(0x78).is_usable(), "F9 alone is fine");
+        assert!(plain(0x13).is_usable(), "Pause alone is fine");
+        assert!(!Hotkey::NONE.is_usable());
+    }
+
+    #[test]
+    fn a_file_starting_with_a_byte_order_mark_still_loads() {
+        let dir = std::env::temp_dir().join(format!("deskreplay-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "\u{feff}{\"fps\": 30}").unwrap();
+        assert_eq!(Settings::load(&path).fps, 30);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

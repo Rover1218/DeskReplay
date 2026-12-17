@@ -13,9 +13,10 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
-    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOLDERID_Videos,
-    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, KF_FLAG_DEFAULT,
-    SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath, SIGDN_FILESYSPATH, ShellExecuteW,
+    FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
+    FOLDERID_Videos, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    KF_FLAG_DEFAULT, SHFILEOPSTRUCTW, SHFileOperationW, SHGetKnownFolderPath, SIGDN_FILESYSPATH,
+    ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -71,9 +72,12 @@ pub fn local_time() -> LocalTime {
     }
 }
 
-/// Opens a file or folder the way double-clicking it would.
-pub fn open(path: &Path) {
-    unsafe {
+/// ShellExecute returns a number above this when it worked.
+const SHELL_OK_ABOVE: isize = 32;
+
+/// Opens a file or folder the way double-clicking it would; false if Windows could not.
+pub fn open(path: &Path) -> bool {
+    let result = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
@@ -81,8 +85,9 @@ pub fn open(path: &Path) {
             None,
             None,
             SW_SHOWNORMAL,
-        );
-    }
+        )
+    };
+    result.0 as isize > SHELL_OK_ABOVE
 }
 
 /// Opens Explorer with `path` selected.
@@ -108,7 +113,14 @@ pub fn recycle(path: &Path) -> bool {
     let mut operation = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+        // Windows asks first if the file cannot go to the Recycle Bin (too big, or a drive
+        // without one) instead of deleting it for good without a word.
+        fFlags: (FOF_ALLOWUNDO
+            | FOF_NOCONFIRMATION
+            | FOF_SILENT
+            | FOF_NOERRORUI
+            | FOF_WANTNUKEWARNING)
+            .0 as u16,
         ..Default::default()
     };
     unsafe { SHFileOperationW(&mut operation) == 0 && !operation.fAnyOperationsAborted.as_bool() }
@@ -202,6 +214,24 @@ pub fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
         CoTaskMemFree(Some(name.0.cast()));
         path.map(PathBuf::from)
     }
+}
+
+/// Present while the app runs; still there at the next start means it did not quit properly.
+fn running_marker() -> PathBuf {
+    app_dir().join("running")
+}
+
+/// Marks the app as running; true if the last run ended without quitting properly.
+pub fn mark_running() -> bool {
+    let marker = running_marker();
+    let crashed = marker.exists();
+    let _ = std::fs::create_dir_all(app_dir());
+    let _ = std::fs::write(&marker, std::process::id().to_string());
+    crashed
+}
+
+pub fn mark_quit() {
+    let _ = std::fs::remove_file(running_marker());
 }
 
 /// Adds a line to `log.txt`, starting a fresh file when it gets big.

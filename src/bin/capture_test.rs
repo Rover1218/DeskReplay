@@ -22,6 +22,8 @@ use deskreplay::win::{MediaFoundation, use_com, use_real_pixels, verify};
 struct Args {
     options: Options,
     game_gpu: bool,
+    /// Pick the screen, chip and monitor exactly as the app does.
+    auto: bool,
     seconds: u64,
     save: i64,
     out: PathBuf,
@@ -31,6 +33,7 @@ fn parse() -> Result<Args, String> {
     let mut source = SourceKind::Synthetic { still: false };
     let (mut seconds, mut save, mut fps, mut mbps) = (60, 30, 60, 20);
     let (mut low_delay, mut sound, mut mic, mut game_gpu) = (true, true, false, false);
+    let mut auto = false;
     let mut out = PathBuf::from("capture_test.mp4");
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -53,6 +56,7 @@ fn parse() -> Result<Args, String> {
             "--out" => out = value()?.into(),
             "--queued" => low_delay = false,
             "--game-gpu" => game_gpu = true,
+            "--auto" => auto = true,
             "--no-sound" => sound = false,
             "--mic" => mic = true,
             other => return Err(format!("unknown option {other}")),
@@ -87,6 +91,7 @@ fn parse() -> Result<Args, String> {
     Ok(Args {
         options,
         game_gpu,
+        auto,
         seconds: u64::from(seconds),
         save: i64::from(save) * TICKS_PER_SECOND,
         out,
@@ -95,6 +100,30 @@ fn parse() -> Result<Args, String> {
 
 fn mb(bytes: u64) -> f64 {
     bytes as f64 / 1_048_576.0
+}
+
+/// The screen and chip the app would record with its default settings.
+fn app_choice() -> Result<(windows::Win32::Graphics::Gdi::HMONITOR, Gpu), String> {
+    use deskreplay::win::detect;
+    let chips = detect::chips().map_err(|e| e.to_string())?;
+    let screens = detect::screens().map_err(|e| e.to_string())?;
+    let plan = deskreplay::plan::choose(
+        &deskreplay::settings::Settings::default(),
+        &screens,
+        &chips,
+        detect::wgc_supported(),
+    )?;
+    let monitor = detect::monitor(&plan.screen.device).ok_or("screen not found")?;
+    println!(
+        "app's choice: {} on {}, monitor {:?} (primary {:?})",
+        plan.screen.device,
+        plan.chip.name,
+        monitor,
+        primary_monitor()
+    );
+    let adapter = detect::adapter(plan.chip.id).map_err(|e| e.to_string())?;
+    let gpu = Gpu::for_chip(adapter, monitor, plan.screen.size).map_err(|e| e.to_string())?;
+    Ok((monitor, gpu))
 }
 
 fn main() -> ExitCode {
@@ -112,8 +141,15 @@ fn run() -> Result<(), String> {
     use_real_pixels();
     use_com();
     let _mf = MediaFoundation::start().map_err(|e| format!("Media Foundation: {e}"))?;
-    let monitor = primary_monitor();
-    let gpu = Gpu::for_monitor(monitor).map_err(|e| format!("graphics: {e}"))?;
+    let (monitor, gpu) = if args.auto {
+        app_choice()?
+    } else {
+        let monitor = primary_monitor();
+        (
+            monitor,
+            Gpu::for_monitor(monitor).map_err(|e| format!("graphics: {e}"))?,
+        )
+    };
     let gpu = if args.game_gpu {
         let adapter = Gpu::game_adapter().map_err(|e| format!("game graphics chip: {e}"))?;
         Gpu::for_adapter(adapter, gpu.size).map_err(|e| format!("game graphics chip: {e}"))?

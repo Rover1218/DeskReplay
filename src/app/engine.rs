@@ -72,6 +72,9 @@ struct Running {
     started: Instant,
     encoded: u64,
     progress_at: Instant,
+    /// New pictures counted at the last tick, and how many arrived in the second before it.
+    captured: u64,
+    rate: u64,
 }
 
 /// What the app should tell the person after an event.
@@ -98,7 +101,8 @@ pub struct Engine {
     paused: bool,
     asleep: bool,
     saving: Vec<PathBuf>,
-    disk_checked: Instant,
+    /// `None` until the first check. (`Instant::now() - 30 s` can fail just after boot.)
+    disk_checked: Option<Instant>,
 }
 
 impl Engine {
@@ -120,7 +124,7 @@ impl Engine {
             paused: false,
             asleep: false,
             saving: Vec::new(),
-            disk_checked: Instant::now() - DISK_CHECK_EVERY,
+            disk_checked: None,
         }
     }
 
@@ -145,6 +149,11 @@ impl Engine {
         self.running
             .as_ref()
             .map_or(0, |r| r.started.elapsed().as_secs().min(keep))
+    }
+
+    /// New pictures in the last second: about the frame rate while something moves.
+    pub fn pictures_per_second(&self) -> Option<u64> {
+        self.running.as_ref().map(|r| r.rate)
     }
 
     pub fn start(&mut self) {
@@ -201,14 +210,27 @@ impl Engine {
         self.status = Status::Asleep;
     }
 
-    /// After sleep or a screen change, give Windows a moment before starting again.
+    /// After sleep, give Windows a moment before starting again.
     pub fn wake_up(&mut self, after: Duration) {
         self.asleep = false;
-        if !self.paused {
-            self.stop_recording();
-            self.status = Status::Starting;
-            self.retry_at = Some(Instant::now() + after);
+        if self.paused {
+            self.status = Status::Paused;
+        } else {
+            self.restart_after(after);
         }
+    }
+
+    /// The screens changed (resolution, a screen plugged in): start again on the new layout.
+    pub fn screens_changed(&mut self, after: Duration) {
+        if !self.paused && !self.asleep {
+            self.restart_after(after);
+        }
+    }
+
+    fn restart_after(&mut self, after: Duration) {
+        self.stop_recording();
+        self.status = Status::Starting;
+        self.retry_at = Some(Instant::now() + after);
     }
 
     pub fn apply(&mut self, settings: Settings) {
@@ -236,25 +258,38 @@ impl Engine {
         Notice::Problem(why)
     }
 
+    /// Why recording cannot go on for lack of disk space, if that is the case.
+    fn disk_too_full() -> Option<String> {
+        let root = Self::buffer_root();
+        if free_space(&root).is_none_or(|free| free >= MIN_FREE) {
+            return None;
+        }
+        let drive = root
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned());
+        Some(format!(
+            "Less than 3 GB is free on {}. Recording waits until there is room.",
+            drive.unwrap_or_default()
+        ))
+    }
+
     /// Runs once a second: restarts a stuck recording and watches the disk.
     pub fn tick(&mut self) -> Option<Notice> {
         let now = Instant::now();
-        if now - self.disk_checked >= DISK_CHECK_EVERY {
-            self.disk_checked = now;
-            let root = Self::buffer_root();
-            if free_space(&root).is_some_and(|free| free < MIN_FREE) && !self.paused {
-                let drive = root
-                    .components()
-                    .next()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned());
-                let why = format!(
-                    "Less than 3 GB is free on {}. Recording waits until there is room.",
-                    drive.unwrap_or_default()
-                );
+        let check_disk = self
+            .disk_checked
+            .is_none_or(|at| now.duration_since(at) >= DISK_CHECK_EVERY);
+        if check_disk && self.running.is_some() {
+            self.disk_checked = Some(now);
+            if let Some(why) = Self::disk_too_full() {
                 return Some(self.problem(why));
             }
         }
         if let Some(running) = &mut self.running {
+            let captured = running.recorder.counters.captured.load(Ordering::Relaxed);
+            running.rate = captured - running.captured;
+            running.captured = captured;
             if let Some(error) = running.recorder.errors().first() {
                 let why = format!("Recording stopped: {error}");
                 return Some(self.problem(why));
@@ -273,7 +308,12 @@ impl Engine {
             }
         }
         if self.retry_at.is_some_and(|at| now >= at) {
-            self.start();
+            // Starting while the disk is still full would only throw away what is kept.
+            if Self::disk_too_full().is_some() {
+                self.retry_at = Some(now + DISK_CHECK_EVERY);
+            } else {
+                self.start();
+            }
         }
         None
     }
@@ -329,11 +369,13 @@ impl Engine {
             started: now,
             encoded: 0,
             progress_at: now,
+            captured: 0,
+            rate: 0,
         });
     }
 
-    /// Saves the last `seconds` as a clip in the background.
-    pub fn save(&mut self, seconds: u32) -> Result<(), String> {
+    /// Saves the last `seconds` as a clip in the background, named after `app` if given.
+    pub fn save(&mut self, seconds: u32, app: Option<&str>) -> Result<(), String> {
         let store = self
             .running
             .as_ref()
@@ -343,12 +385,8 @@ impl Engine {
         let folder = self.clips_folder();
         std::fs::create_dir_all(&folder)
             .map_err(|e| format!("Cannot use {}: {e}", folder.display()))?;
-        let app = if self.settings.name_after_app {
-            detect::foreground_app().map(|a| a.name)
-        } else {
-            None
-        };
-        let name = clip_name(app.as_deref(), local_time());
+        let app = app.filter(|_| self.settings.name_after_app);
+        let name = clip_name(app, local_time());
         let mut path = unique_path(&folder, &name);
         // Two saves within the same second must not pick the same name.
         let mut n = 2;
@@ -358,9 +396,10 @@ impl Engine {
         }
         self.saving.push(path.clone());
         let (sender, wake) = (self.sender.clone(), self.wake);
+        let expect_sound = self.settings.system_sound || self.settings.mic;
         std::thread::spawn(move || {
             use_com();
-            let result = save_clip(&store, seconds, &path);
+            let result = save_clip(&store, seconds, &path, expect_sound);
             let _ = sender.send(Event::Saved(path, result));
             post(wake);
         });
@@ -428,6 +467,10 @@ fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> Result
     let monitor = detect::monitor(&plan.screen.device).ok_or("the screen is no longer there")?;
     let adapter = detect::adapter(plan.chip.id).map_err(|e| e.message())?;
     let gpu = Gpu::for_chip(adapter, monitor, plan.screen.size).map_err(|e| e.message())?;
+    if plan.method == Method::Duplication && gpu.output.is_none() {
+        // On laptops where the game chip encodes, Windows hides the screen from this chip.
+        return Err("Desktop Duplication cannot reach this screen on this PC".into());
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
@@ -466,7 +509,12 @@ fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> Result
     })
 }
 
-fn save_clip(store: &Store, seconds: u32, path: &Path) -> Result<SavedClip, String> {
+fn save_clip(
+    store: &Store,
+    seconds: u32,
+    path: &Path,
+    expect_sound: bool,
+) -> Result<SavedClip, String> {
     let ticks = i64::from(seconds) * TICKS_PER_SECOND;
     let files = || -> Result<Vec<PathBuf>, String> {
         let mut store = lock(store);
@@ -485,8 +533,11 @@ fn save_clip(store: &Store, seconds: u32, path: &Path) -> Result<SavedClip, Stri
     }
     .map_err(|e| format!("The clip could not be saved: {e}"))?;
     let warning = match verify::check(path) {
-        Ok(c) if c.first_picture && c.last_picture => None,
-        Ok(_) => Some("Some pictures in it could not be decoded.".to_string()),
+        Ok(c) if !(c.first_picture && c.last_picture) => {
+            Some("Some pictures in it could not be decoded.".to_string())
+        }
+        Ok(c) if expect_sound && !c.sound => Some("It has no sound.".to_string()),
+        Ok(_) => None,
         Err(e) => Some(format!("Windows could not play it back: {}", e.message())),
     };
     Ok(SavedClip {

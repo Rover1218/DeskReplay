@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -154,6 +154,7 @@ impl Recorder {
             counters,
         });
         recorder.run("encoding", false, move || job.into_inner().run());
+        let (opened, ready) = sync_channel(1);
         let job = AnyThread(CaptureJob {
             gpu: gpu.clone(),
             monitor,
@@ -165,6 +166,7 @@ impl Recorder {
             counters: recorder.counters.clone(),
             border: recorder.border.clone(),
             options: options.clone(),
+            opened,
         });
         let to = recorder.messages.clone();
         recorder.run("capture", true, move || {
@@ -173,6 +175,18 @@ impl Recorder {
                 .run()
                 .inspect_err(|_| drop(to.send(Message::CaptureEnded)))
         });
+        // A screen that cannot be captured fails the start, so the next way can be tried.
+        match ready.recv_timeout(OPEN_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(why)) => {
+                recorder.stop();
+                return Err(format!("starting the capture: {why}"));
+            }
+            Err(_) => {
+                recorder.stop();
+                return Err("starting the capture: it did not answer".into());
+            }
+        }
         if options.sound.any() {
             let (stop, store, sound) = (
                 recorder.stop.clone(),
@@ -248,6 +262,9 @@ impl Recorder {
         self.errors()
     }
 }
+
+/// The longest wait for the capture to start before giving up.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn record_sound(
     options: &SoundOptions,
@@ -338,6 +355,8 @@ struct CaptureJob {
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     border: Arc<Mutex<String>>,
+    /// Told once whether capture could start.
+    opened: SyncSender<Result<(), String>>,
 }
 
 impl CaptureJob {
@@ -355,10 +374,16 @@ impl CaptureJob {
     }
 
     fn run(self) -> windows::core::Result<()> {
-        let mut source = self.open()?;
-        let converter = Converter::new(&self.gpu, self.gpu.size, self.size)?;
-        // Kept so that a still screen can be repeated.
-        let latest = self.gpu.nv12(self.size)?;
+        let started = self.open().and_then(|source| {
+            let converter = Converter::new(&self.gpu, self.gpu.size, self.size)?;
+            // Kept so that a still screen can be repeated.
+            let latest = self.gpu.nv12(self.size)?;
+            Ok((source, converter, latest))
+        });
+        let _ = self
+            .opened
+            .send(started.as_ref().map(|_| ()).map_err(|e| e.message()));
+        let (mut source, converter, latest) = started?;
         let mut pacer = Pacer::new(self.options.fps);
         let mut grid = Grid::new(self.options.fps);
         let mut last_time: Option<i64> = None;

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use deskreplay::library::{length_text, size_text};
 use deskreplay::settings::{CLIP_CHOICES, Hotkey, Settings};
-use deskreplay::win::{MediaFoundation, audio, detect, use_com, use_real_pixels};
+use deskreplay::win::{MediaFoundation, audio, detect, keep_full_speed, use_com, use_real_pixels};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
 };
@@ -31,7 +31,7 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LVN_ENDLABELEDITW, LVN_ITEMCHANGED, LVN_KEYDOWN,
@@ -77,7 +77,14 @@ const PBT_APMRESUMESUSPEND: u32 = 7;
 const PBT_APMRESUMEAUTOMATIC: u32 = 18;
 const SETTLE_AFTER_WAKE: Duration = Duration::from_secs(3);
 const SETTLE_AFTER_DISPLAY_CHANGE: Duration = Duration::from_secs(2);
-const LONGEST_QUIT_WAIT: Duration = Duration::from_secs(10);
+/// A 5-minute clip at a high bit rate takes a while to copy out of the buffer.
+const LONGEST_QUIT_WAIT: Duration = Duration::from_secs(60);
+
+/// Events that arrived while the app state was busy; handled on the next tick.
+const LATER_SLEEP: u8 = 1;
+const LATER_WAKE: u8 = 2;
+const LATER_SCREENS: u8 = 4;
+const LATER_TASKBAR: u8 = 8;
 
 const HINT_GREY: COLORREF = COLORREF(0x00606060);
 
@@ -93,6 +100,11 @@ struct App {
     reports: (Sender<String>, Receiver<String>),
     report_running: bool,
     told_about_tray: bool,
+    /// The last program the user was in (process id, name), for naming clips saved from the
+    /// tray or the window, which are in front themselves by then. No name means the desktop.
+    last_app: (u32, Option<String>),
+    /// The clip being renamed, kept by path because the list can refill during the edit.
+    renaming: Option<PathBuf>,
 }
 
 /// What the colour handler needs, kept apart from `App` so painting never waits on it.
@@ -108,6 +120,7 @@ thread_local! {
     static COLOURS: RefCell<Colours> = RefCell::new(Colours::default());
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static LATER: Cell<u8> = const { Cell::new(0) };
 }
 
 /// Runs `f` on the app state, unless it is already in use further up the stack.
@@ -126,6 +139,12 @@ fn settings_path() -> PathBuf {
 pub fn run() -> i32 {
     use_real_pixels();
     std::panic::set_hook(Box::new(|info| system::log(&format!("crash: {info}"))));
+    if let Err(e) = keep_full_speed() {
+        system::log(&format!(
+            "Windows may slow recording down in the background: {}",
+            e.message()
+        ));
+    }
     let args: Vec<String> = std::env::args().collect();
     let background = args.iter().any(|a| a == "--background");
     let snapshot_dir = args
@@ -161,6 +180,11 @@ pub fn run() -> i32 {
     };
     let Some(host) = create_host() else {
         system::log("the app's hidden window could not be made");
+        ui::tell(
+            HWND(std::ptr::null_mut()),
+            "DeskReplay",
+            "DeskReplay could not start: Windows refused to make its window. Try again after a restart.",
+        );
         return 1;
     };
     start_app(host);
@@ -209,6 +233,7 @@ fn create_host() -> Option<HWND> {
 }
 
 fn start_app(host: HWND) {
+    let crashed = system::mark_running();
     let path = settings_path();
     let mut settings = Settings::load(&path);
     settings.start_with_windows = system::starts_with_windows();
@@ -230,7 +255,19 @@ fn start_app(host: HWND) {
         reports: channel(),
         report_running: false,
         told_about_tray: false,
+        last_app: (0, None),
+        renaming: None,
     };
+    let mut warnings = Vec::new();
+    if crashed {
+        system::log("the last run did not end properly");
+        warnings
+            .push("DeskReplay closed unexpectedly last time. It is recording again.".to_string());
+    }
+    warnings.extend(app.key_problems.iter().cloned());
+    if !warnings.is_empty() {
+        app.tray.balloon("DeskReplay", &warnings.join("\n"), true);
+    }
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     unsafe { SetTimer(Some(host), TICK, TICK_MS, None) };
     system::log("started");
@@ -238,7 +275,8 @@ fn start_app(host: HWND) {
 
 fn message_loop() {
     let mut message = MSG::default();
-    while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+    // GetMessage returns -1 on an error, which must end the loop too.
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
         let main = MAIN.get();
         // Lets Tab move between the main window's controls.
         if !main.is_invalid() && unsafe { IsDialogMessageW(main, &message) }.as_bool() {
@@ -263,6 +301,14 @@ fn register_hotkeys(host: HWND, s: &Settings) -> Vec<String> {
     for (id, key, what) in keys {
         let _ = unsafe { UnregisterHotKey(Some(host), id) };
         if !key.is_set() {
+            continue;
+        }
+        if !key.is_usable() {
+            problems.push(format!(
+                "{} needs Ctrl, Shift or Alt with it, or it would stop that key working \
+                 everywhere else, so {what} has no hotkey.",
+                key.text()
+            ));
             continue;
         }
         if used.contains(&key) {
@@ -348,7 +394,9 @@ impl App {
                 Notice::Saved(clip) => self.saved(&clip),
                 Notice::SaveFailed(why) => self.tray.balloon("Clip not saved", &why, true),
                 Notice::Problem(why) => {
-                    if self.last_problem.as_ref() != Some(&why) && self.engine.settings.notify {
+                    // Always told, whatever the notification setting: recording must never
+                    // stop without the user knowing.
+                    if self.last_problem.as_ref() != Some(&why) {
                         self.tray.balloon("DeskReplay is not recording", &why, true);
                     }
                     self.last_problem = Some(why);
@@ -509,20 +557,95 @@ impl App {
     }
 
     fn save(&mut self, seconds: u32) {
-        if let Err(why) = self.engine.save(seconds) {
+        self.note_foreground();
+        let app = self.last_app.1.clone();
+        if let Err(why) = self.engine.save(seconds, app.as_deref()) {
             self.tray.balloon("Clip not saved", &why, true);
         }
     }
 
-    fn quit(&mut self) {
+    /// Remembers which program the user is in, ignoring this app and the taskbar.
+    fn note_foreground(&mut self) {
+        let window = unsafe { GetForegroundWindow() };
+        if window.is_invalid() || is_taskbar(window) {
+            return;
+        }
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+        if process == 0 || process == unsafe { GetCurrentProcessId() } {
+            return;
+        }
+        // Looking up the name reads the program file, so only when the program changes.
+        if process != self.last_app.0 {
+            self.last_app = (process, detect::foreground_app().map(|a| a.name));
+        }
+    }
+
+    /// Handles events that may also have been put off with `LATER`.
+    fn react(&mut self, events: u8) {
+        if events & LATER_SLEEP != 0 {
+            system::log("going to sleep");
+            self.engine.sleep();
+        }
+        if events & LATER_WAKE != 0 {
+            system::log("woke up");
+            self.engine.wake_up(SETTLE_AFTER_WAKE);
+        }
+        if events & LATER_SCREENS != 0 {
+            system::log("the screens changed");
+            self.engine.screens_changed(SETTLE_AFTER_DISPLAY_CHANGE);
+        }
+        if events & LATER_TASKBAR != 0 {
+            let tip = self.tip.clone();
+            self.tray.add(light(&self.engine.status), &tip);
+        }
+        self.refresh();
+    }
+
+    /// Waits for clips being saved, then stops; returns why any of them failed.
+    fn quit(&mut self) -> Vec<String> {
         let until = Instant::now() + LONGEST_QUIT_WAIT;
+        let mut failed = Vec::new();
         while self.engine.is_saving() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(100));
-            let _ = self.engine.events();
+            for notice in self.engine.events() {
+                if let Notice::SaveFailed(why) = notice {
+                    system::log(&format!("a clip failed while quitting: {why}"));
+                    failed.push(why);
+                }
+            }
+        }
+        if self.engine.is_saving() {
+            failed
+                .push("A clip was still being saved after a minute and may be incomplete.".into());
         }
         self.engine.shutdown();
         self.tray.remove();
+        system::mark_quit();
         system::log("quit");
+        failed
+    }
+}
+
+/// The taskbar or its tray overflow, which come to the front when the tray icon is used.
+fn is_taskbar(window: HWND) -> bool {
+    let mut class = [0u16; 64];
+    let length = unsafe { GetClassNameW(window, &mut class) };
+    let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+    matches!(
+        class.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Xaml_WindowedPopupClass"
+    )
+}
+
+/// Handles an event now, or on the next tick if the app state is busy.
+fn react_or_later(events: u8) {
+    if with_app(|app| app.react(events)).is_none() {
+        LATER.set(LATER.get() | events);
     }
 }
 
@@ -546,27 +669,30 @@ unsafe extern "system" fn host_proc(
             on_power(wparam.0 as u32);
             return LRESULT(1);
         }
-        WM_DISPLAYCHANGE => {
-            with_app(|app| app.engine.wake_up(SETTLE_AFTER_DISPLAY_CHANGE));
-        }
+        WM_DISPLAYCHANGE => react_or_later(LATER_SCREENS),
         WM_QUERYENDSESSION => return LRESULT(1),
         // Asked to close from outside, for example by an uninstaller: quit properly.
         WM_CLOSE => quit(),
         WM_ENDSESSION if wparam.0 != 0 => {
-            with_app(App::quit);
+            if with_app(App::quit).is_none() {
+                system::mark_quit();
+            }
         }
-        m if m != 0 && m == TASKBAR_CREATED.get() => {
-            with_app(|app| {
-                app.tray.add(light(&app.engine.status), &app.tip.clone());
-            });
-        }
+        m if m != 0 && m == TASKBAR_CREATED.get() => react_or_later(LATER_TASKBAR),
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
     LRESULT(0)
 }
 
 fn tick(timer: bool) {
-    with_app(|app| {
+    let later = LATER.replace(0);
+    let done = with_app(|app| {
+        if later != 0 {
+            app.react(later);
+        }
+        if timer {
+            app.note_foreground();
+        }
         let mut notices = app.engine.events();
         if timer {
             notices.extend(app.engine.tick());
@@ -577,24 +703,15 @@ fn tick(timer: bool) {
             sync_dirty(app);
         }
     });
+    if done.is_none() {
+        LATER.set(LATER.get() | later);
+    }
 }
 
 fn on_power(event: u32) {
     match event {
-        PBT_APMSUSPEND => {
-            with_app(|app| {
-                system::log("going to sleep");
-                app.engine.sleep();
-                app.refresh();
-            });
-        }
-        PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => {
-            with_app(|app| {
-                system::log("woke up");
-                app.engine.wake_up(SETTLE_AFTER_WAKE);
-                app.refresh();
-            });
-        }
+        PBT_APMSUSPEND => react_or_later(LATER_SLEEP),
+        PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => react_or_later(LATER_WAKE),
         _ => {}
     }
 }
@@ -670,7 +787,11 @@ fn on_hotkey(id: i32, lparam: LPARAM) {
 
 fn quit() {
     close_window(false);
-    with_app(App::quit);
+    let failed = with_app(App::quit).unwrap_or_default();
+    if !failed.is_empty() {
+        let text = format!("A clip was not saved:\n{}", failed.join("\n"));
+        ui::tell(HWND(std::ptr::null_mut()), "DeskReplay", &text);
+    }
     unsafe { PostQuitMessage(0) };
 }
 
@@ -679,7 +800,22 @@ fn open_clips_folder() {
         return;
     };
     let _ = std::fs::create_dir_all(&folder);
-    system::open(&folder);
+    if !system::open(&folder) {
+        let text = format!("The folder {} could not be opened.", folder.display());
+        ui::tell(MAIN.get(), "DeskReplay", &text);
+    }
+}
+
+fn play_selected() {
+    with_selected(|path| {
+        if !system::open(path) {
+            ui::tell(
+                MAIN.get(),
+                "Play clip",
+                "The clip could not be opened. Is a video player installed?",
+            );
+        }
+    });
 }
 
 fn start_report() {
@@ -908,7 +1044,7 @@ fn on_command(id: i32) {
                 app.refresh();
             });
         }
-        ID_PLAY => with_selected(system::open),
+        ID_PLAY => play_selected(),
         ID_SHOW => with_selected(system::show_in_folder),
         ID_RENAME => start_rename(),
         ID_DELETE => delete_selected(),
@@ -948,7 +1084,7 @@ unsafe fn on_notify(header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
         (ID_LIST, LVN_ITEMCHANGED) => {
             with_app(|app| app.window.as_ref().map(MainWindow::refresh_clip_buttons));
         }
-        (ID_LIST, NM_DBLCLK) => with_selected(system::open),
+        (ID_LIST, NM_DBLCLK) => play_selected(),
         (ID_LIST, LVN_KEYDOWN) => {
             // SAFETY: LVN_KEYDOWN carries an NMLVKEYDOWN.
             let key = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) }.wVKey;
@@ -964,8 +1100,11 @@ unsafe fn on_notify(header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
             let text = (!info.item.pszText.is_null())
                 .then(|| unsafe { info.item.pszText.to_string() }.ok())
                 .flatten();
-            if let Some(text) = text {
-                rename(info.item.iItem, &text);
+            match text {
+                Some(text) => rename(&text),
+                None => {
+                    with_app(|app| app.renaming = None);
+                }
             }
             return Some(LRESULT(0));
         }
@@ -1009,12 +1148,19 @@ fn with_selected(f: impl FnOnce(&Path)) {
 fn start_rename() {
     let target = with_app(|app| {
         let window = app.window.as_ref()?;
-        window.list.selected().map(|row| (window.list.0, row))
+        let row = window.list.selected()?;
+        app.renaming = Some(window.clips.get(row)?.path.clone());
+        Some((window.list.0, row))
     })
     .flatten();
     if let Some((list, row)) = target {
         ui::List(list).edit(row);
     }
+}
+
+/// Windows ignores case in names, so a change of case alone is not a clash with another clip.
+fn only_case_differs(old: &Path, new: &Path) -> bool {
+    old != new && old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase()
 }
 
 /// A file name from what was typed: no characters Windows forbids, no trailing dots.
@@ -1028,16 +1174,9 @@ fn clean_name(typed: &str) -> String {
     kept.trim().to_string()
 }
 
-fn rename(row: i32, typed: &str) {
+fn rename(typed: &str) {
     let name = clean_name(typed);
-    let Some(old) = with_app(|app| {
-        app.window
-            .as_ref()?
-            .clips
-            .get(row as usize)
-            .map(|c| c.path.clone())
-    })
-    .flatten() else {
+    let Some(old) = with_app(|app| app.renaming.take()).flatten() else {
         return;
     };
     if name.is_empty() {
@@ -1047,7 +1186,7 @@ fn rename(row: i32, typed: &str) {
     if new == old {
         return;
     }
-    let problem = if new.exists() {
+    let problem = if new.exists() && !only_case_differs(&old, &new) {
         Some("A clip with that name is already there.".to_string())
     } else {
         std::fs::rename(&old, &new)
@@ -1121,7 +1260,22 @@ fn change_folder() {
 
 #[cfg(test)]
 mod tests {
-    use super::clean_name;
+    use super::{clean_name, only_case_differs};
+    use std::path::Path;
+
+    #[test]
+    fn a_change_of_case_alone_is_not_a_clash() {
+        let old = Path::new(r"C:\Clips\boss fight.mp4");
+        assert!(only_case_differs(
+            old,
+            Path::new(r"C:\Clips\Boss Fight.mp4")
+        ));
+        assert!(!only_case_differs(
+            old,
+            Path::new(r"C:\Clips\boss fight 2.mp4")
+        ));
+        assert!(!only_case_differs(old, old));
+    }
 
     #[test]
     fn typed_names_lose_forbidden_characters() {

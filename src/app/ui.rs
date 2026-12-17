@@ -142,8 +142,11 @@ impl Builder {
     }
 }
 
+/// Changes a control's text; leaves it alone when it already says that, so nothing flickers.
 pub fn set_text(hwnd: HWND, text: &str) {
-    let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(text)) };
+    if self::text(hwnd) != text {
+        let _ = unsafe { SetWindowTextW(hwnd, &HSTRING::from(text)) };
+    }
 }
 
 pub fn text(hwnd: HWND) -> String {
