@@ -244,6 +244,8 @@ impl Engine {
 
     pub fn shutdown(&mut self) {
         self.stop_recording();
+        // No retry may start a recording once the app is quitting.
+        self.retry_at = None;
         self.last_store = None;
         let _ = std::fs::remove_dir_all(Self::buffer_root());
     }

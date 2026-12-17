@@ -604,6 +604,8 @@ impl App {
 
     /// Waits for clips being saved, then stops; returns why any of them failed.
     fn quit(&mut self) -> Vec<String> {
+        // A message shown while quitting runs messages of its own; the timer must not act.
+        let _ = unsafe { KillTimer(Some(self.host), TICK) };
         let until = Instant::now() + LONGEST_QUIT_WAIT;
         let mut failed = Vec::new();
         while self.engine.is_saving() && Instant::now() < until {
