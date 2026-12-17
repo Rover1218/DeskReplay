@@ -6,7 +6,12 @@ use deskreplay::packet::{Kind, TICKS_PER_SECOND as S};
 fn pictures(files: &[std::path::PathBuf]) -> Vec<i64> {
     let mut times = Vec::new();
     for f in files {
-        times.extend(SegmentReader::open(f).unwrap().filter(|p| p.kind == Kind::Video).map(|p| p.time));
+        times.extend(
+            SegmentReader::open(f)
+                .unwrap()
+                .filter(|p| p.kind == Kind::Video)
+                .map(|p| p.time),
+        );
     }
     times
 }
@@ -18,7 +23,10 @@ fn packets_come_back_exactly_as_written() {
     let reader = SegmentReader::open(&w.files()[0]).unwrap();
     assert_eq!(reader.format(), FORMAT);
     let first = reader.into_iter().next().unwrap();
-    assert_eq!((first.kind, first.time, first.key), (Kind::Video, 5 * S, true));
+    assert_eq!(
+        (first.kind, first.time, first.key),
+        (Kind::Video, 5 * S, true)
+    );
     assert_eq!(first.data, picture(0, true));
 }
 
@@ -29,7 +37,10 @@ fn every_file_starts_with_a_keyframe_and_lasts_about_ten_seconds() {
     let files = w.files();
     assert_eq!(files.len(), 4);
     for (i, f) in files.iter().enumerate() {
-        let first = SegmentReader::open(f).unwrap().find(|p| p.kind == Kind::Video).unwrap();
+        let first = SegmentReader::open(f)
+            .unwrap()
+            .find(|p| p.kind == Kind::Video)
+            .unwrap();
         assert!(first.key);
         assert_eq!(first.time, i as i64 * 10 * S);
     }
@@ -81,7 +92,13 @@ fn a_damaged_length_does_not_ask_for_gigabytes() {
 fn nothing_is_stored_before_the_first_keyframe() {
     let dir = TempDir::new("firstkey");
     let mut w = BufferWriter::create(&dir.0, FORMAT, 60 * S).unwrap();
-    let late = deskreplay::packet::Packet { kind: Kind::Video, time: 0, duration: 1, key: false, data: picture(1, false) };
+    let late = deskreplay::packet::Packet {
+        kind: Kind::Video,
+        time: 0,
+        duration: 1,
+        key: false,
+        data: picture(1, false),
+    };
     w.push(&late).unwrap();
     assert!(w.files().is_empty());
 }

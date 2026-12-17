@@ -1,0 +1,79 @@
+//! Everything that talks to Windows.
+
+pub mod aac;
+pub mod audio;
+pub mod capture;
+pub mod duplication;
+pub mod encoder;
+pub mod gpu;
+pub mod metrics;
+pub mod recorder;
+pub mod synthetic;
+pub mod verify;
+pub mod wgc;
+
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::core::Result;
+
+/// Lets this program use the NVIDIA chip on a laptop with two graphics chips. Without it the
+/// NVIDIA driver refuses to start its encoder here. Exported by `build.rs`.
+#[used]
+#[unsafe(no_mangle)]
+pub static NvOptimusEnablement: u32 = 1;
+
+/// Moves a COM object to another thread. Only for objects Windows documents as usable
+/// from any thread: D3D11 (with multithread protection), Media Foundation and WASAPI.
+pub struct AnyThread<T>(pub T);
+unsafe impl<T> Send for AnyThread<T> {}
+unsafe impl<T> Sync for AnyThread<T> {}
+
+impl<T> AnyThread<T> {
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+/// Keeps Media Foundation running while it lives.
+pub struct MediaFoundation(());
+
+impl MediaFoundation {
+    pub fn start() -> Result<Self> {
+        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE)? };
+        Ok(Self(()))
+    }
+}
+
+impl Drop for MediaFoundation {
+    fn drop(&mut self) {
+        let _ = unsafe { MFShutdown() };
+    }
+}
+
+/// Real pixels instead of pixels scaled for 125% text size. Call before any window or screen
+/// call; later calls do nothing.
+pub fn use_real_pixels() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+pub fn use_com() {
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
+/// Raw performance counter ticks as 100 ns units.
+pub fn from_qpc(raw: i64) -> i64 {
+    let mut frequency = 0;
+    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    (i128::from(raw) * 10_000_000 / i128::from(frequency.max(1))) as i64
+}
+
+/// The time now, on the clock used for pictures and sound.
+pub fn now() -> i64 {
+    let mut raw = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut raw) };
+    from_qpc(raw)
+}

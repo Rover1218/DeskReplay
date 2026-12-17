@@ -54,8 +54,14 @@ pub fn save_last(files: &[PathBuf], ticks: i64, out: &Path) -> Result<Saved, Sav
         return Err(SaveError::Exists(out.into()));
     }
     // Opened first: an open file stays readable even if the recorder deletes it.
-    let mut readers: Vec<SegmentReader> = files.iter().filter_map(|f| SegmentReader::open(f).ok()).collect();
-    let outlines = readers.iter_mut().map(SegmentReader::outline).collect::<io::Result<Vec<_>>>()?;
+    let mut readers: Vec<SegmentReader> = files
+        .iter()
+        .filter_map(|f| SegmentReader::open(f).ok())
+        .collect();
+    let outlines = readers
+        .iter_mut()
+        .map(SegmentReader::outline)
+        .collect::<io::Result<Vec<_>>>()?;
     let cut = choose(&outlines, ticks).ok_or(SaveError::Empty)?;
 
     let part = out.with_extension("part");
@@ -70,11 +76,19 @@ pub fn save_last(files: &[PathBuf], ticks: i64, out: &Path) -> Result<Saved, Sav
 fn choose(outlines: &[Outline], ticks: i64) -> Option<Saved> {
     let end = outlines.iter().filter_map(|o| o.end).max()?;
     let keys = || outlines.iter().flat_map(|o| o.keyframes.iter().copied());
-    let start = keys().filter(|k| *k <= end - ticks).max().or_else(|| keys().min())?;
+    let start = keys()
+        .filter(|k| *k <= end - ticks)
+        .max()
+        .or_else(|| keys().min())?;
     Some(Saved { start, end })
 }
 
-fn export(readers: Vec<SegmentReader>, outlines: &[Outline], cut: Saved, path: &Path) -> Result<(), SaveError> {
+fn export(
+    readers: Vec<SegmentReader>,
+    outlines: &[Outline],
+    cut: Saved,
+    path: &Path,
+) -> Result<(), SaveError> {
     let mut writer: Option<Mp4Writer> = None;
     // Sound that overlaps the first picture but was stored just before it.
     let mut waiting: Vec<(i64, Vec<u8>)> = Vec::new();

@@ -32,7 +32,12 @@ pub fn split(data: &[u8]) -> Vec<&[u8]> {
 /// The stream settings (SPS and PPS) carried by a keyframe.
 pub fn parameters(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let pieces = split(data);
-    let find = |kind| pieces.iter().find(|p| p[0] & 0x1F == kind && p.len() >= 4).map(|p| p.to_vec());
+    let find = |kind| {
+        pieces
+            .iter()
+            .find(|p| p[0] & 0x1F == kind && p.len() >= 4)
+            .map(|p| p.to_vec())
+    };
     Some((find(SPS)?, find(PPS)?))
 }
 
@@ -51,11 +56,17 @@ pub fn for_mp4(data: &[u8], out: &mut Vec<u8>) {
 mod tests {
     use super::*;
 
-    const KEY: &[u8] = &[0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1, 0x67, 100, 0, 42, 0, 0, 1, 0x68, 1, 2, 3, 0, 0, 1, 0x65, 7, 8];
+    const KEY: &[u8] = &[
+        0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1, 0x67, 100, 0, 42, 0, 0, 1, 0x68, 1, 2, 3, 0, 0, 1, 0x65,
+        7, 8,
+    ];
 
     #[test]
     fn finds_the_settings_with_both_kinds_of_start_code() {
-        assert_eq!(parameters(KEY), Some((vec![0x67, 100, 0, 42], vec![0x68, 1, 2, 3])));
+        assert_eq!(
+            parameters(KEY),
+            Some((vec![0x67, 100, 0, 42], vec![0x68, 1, 2, 3]))
+        );
     }
 
     #[test]

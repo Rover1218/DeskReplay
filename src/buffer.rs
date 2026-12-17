@@ -55,19 +55,41 @@ impl BufferWriter {
     /// Starts a new stretch of recording in `dir`, keeping at least the last `keep` ticks.
     pub fn create(dir: &Path, format: Format, keep: i64) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        let stretch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-        Ok(Self { dir: dir.into(), stretch, format, keep, index: 0, file: None, segments: VecDeque::new(), bytes: 0 })
+        let stretch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Ok(Self {
+            dir: dir.into(),
+            stretch,
+            format,
+            keep,
+            index: 0,
+            file: None,
+            segments: VecDeque::new(),
+            bytes: 0,
+        })
     }
 
     pub fn push(&mut self, packet: &Packet) -> io::Result<()> {
         let key_picture = packet.kind == Kind::Video && packet.key;
-        if key_picture && self.segments.back().is_none_or(|s| packet.time - s.start >= FILE_LENGTH) {
+        if key_picture
+            && self
+                .segments
+                .back()
+                .is_none_or(|s| packet.time - s.start >= FILE_LENGTH)
+        {
             self.next_file(packet.time)?;
         }
         // Sound and pictures before the first keyframe cannot be used.
-        let (Some(file), Some(segment)) = (&mut self.file, self.segments.back_mut()) else { return Ok(()) };
+        let (Some(file), Some(segment)) = (&mut self.file, self.segments.back_mut()) else {
+            return Ok(());
+        };
         if packet.data.len() > MAX_PACKET {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "packet too large"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packet too large",
+            ));
         }
         let mut header = [0u8; PACKET_HEADER];
         header[0..4].copy_from_slice(&(packet.data.len() as u32).to_le_bytes());
@@ -108,22 +130,36 @@ impl BufferWriter {
 
     fn next_file(&mut self, time: i64) -> io::Result<()> {
         self.flush()?;
-        let path = self.dir.join(format!("{}-{:06}.seg", self.stretch, self.index));
-        let mut file = BufWriter::with_capacity(WRITE_BUFFER, OpenOptions::new().write(true).create_new(true).open(&path)?);
+        let path = self
+            .dir
+            .join(format!("{}-{:06}.seg", self.stretch, self.index));
+        let mut file = BufWriter::with_capacity(
+            WRITE_BUFFER,
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?,
+        );
         file.write_all(MAGIC)?;
         for value in [self.format.width, self.format.height, self.format.fps] {
             file.write_all(&value.to_le_bytes())?;
         }
         self.index += 1;
         self.file = Some(file);
-        self.segments.push_back(Segment { path, start: time, end: time });
+        self.segments.push_back(Segment {
+            path,
+            start: time,
+            end: time,
+        });
         Ok(())
     }
 
     fn prune(&mut self) {
         let mut total: i64 = self.segments.iter().map(Segment::length).sum();
         while self.segments.len() > 1 && total - self.segments[0].length() >= self.keep {
-            let Some(old) = self.segments.pop_front() else { return };
+            let Some(old) = self.segments.pop_front() else {
+                return;
+            };
             total -= old.length();
             // A save may be reading it; Windows then removes it once that is done.
             let _ = std::fs::remove_file(&old.path);
@@ -163,10 +199,21 @@ impl SegmentReader {
         let mut head = [0u8; FILE_HEADER];
         file.read_exact(&mut head)?;
         if &head[..8] != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "not a buffer file"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a buffer file",
+            ));
         }
-        let format = Format { width: u32_at(&head, 8), height: u32_at(&head, 12), fps: u32_at(&head, 16) };
-        Ok(Self { file, format, left: size - FILE_HEADER as u64 })
+        let format = Format {
+            width: u32_at(&head, 8),
+            height: u32_at(&head, 12),
+            fps: u32_at(&head, 16),
+        };
+        Ok(Self {
+            file,
+            format,
+            left: size - FILE_HEADER as u64,
+        })
     }
 
     pub fn format(&self) -> Format {
@@ -208,7 +255,11 @@ impl SegmentReader {
         checked.copy_from_slice(&raw[..CHECKED]);
         Some(Header {
             length,
-            kind: if raw[4] == 1 { Kind::Audio } else { Kind::Video },
+            kind: if raw[4] == 1 {
+                Kind::Audio
+            } else {
+                Kind::Video
+            },
             key: raw[5] != 0,
             time: i64_at(&raw, 8),
             duration: i64_at(&raw, 16),
@@ -229,7 +280,13 @@ impl Iterator for SegmentReader {
             return None;
         }
         self.left -= h.length as u64;
-        Some(Packet { kind: h.kind, time: h.time, duration: h.duration, key: h.key, data })
+        Some(Packet {
+            kind: h.kind,
+            time: h.time,
+            duration: h.duration,
+            key: h.key,
+            data,
+        })
     }
 }
 
@@ -247,7 +304,11 @@ const CRC: [u32; 256] = {
     while i < 256 {
         let (mut value, mut bit) = (i as u32, 0);
         while bit < 8 {
-            value = if value & 1 == 1 { 0xEDB8_8320 ^ (value >> 1) } else { value >> 1 };
+            value = if value & 1 == 1 {
+                0xEDB8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
             bit += 1;
         }
         table[i] = value;

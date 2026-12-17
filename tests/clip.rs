@@ -17,7 +17,10 @@ fn the_clip_holds_the_last_30_seconds_and_nothing_older() {
     assert!((30 * S..=31 * S).contains(&length), "{length}");
     let bytes = std::fs::read(&out).unwrap();
     assert!(contains(&bytes, "pic003599"), "newest picture");
-    assert!(contains(&bytes, &format!("pic{:06}", (saved.start - 7 * S) * 60 / S)), "first picture");
+    assert!(
+        contains(&bytes, &format!("pic{:06}", (saved.start - 7 * S) * 60 / S)),
+        "first picture"
+    );
     assert!(!contains(&bytes, "pic001700"), "older than asked for");
     assert!(!dir.0.join("clip.part").exists());
 }
@@ -70,12 +73,29 @@ fn sound_stored_in_the_file_before_its_picture_is_kept() {
     for n in 0..20 * 60 {
         let time = n * S / 60;
         let key = n % 60 == 0;
-        w.push(&Packet { kind: Kind::Video, time, duration: S / 60, key, data: picture(n as u32, key) }).unwrap();
-        w.push(&Packet { kind: Kind::Audio, time: time + 3 * S / 10, duration: S / 60, key: true, data: format!("snd{n:06}").into_bytes() }).unwrap();
+        w.push(&Packet {
+            kind: Kind::Video,
+            time,
+            duration: S / 60,
+            key,
+            data: picture(n as u32, key),
+        })
+        .unwrap();
+        w.push(&Packet {
+            kind: Kind::Audio,
+            time: time + 3 * S / 10,
+            duration: S / 60,
+            key: true,
+            data: format!("snd{n:06}").into_bytes(),
+        })
+        .unwrap();
     }
     w.flush().unwrap();
     let out = dir.0.join("clip.mp4");
     let saved = save_last(&w.files(), 99 * S / 10, &out).unwrap();
     assert_eq!(saved.start, 10 * S);
-    assert!(contains(&std::fs::read(&out).unwrap(), "snd000582"), "the sound at 10.0 s");
+    assert!(
+        contains(&std::fs::read(&out).unwrap(), "snd000582"),
+        "the sound at 10.0 s"
+    );
 }

@@ -18,7 +18,11 @@ pub struct AudioClock {
 
 impl AudioClock {
     pub fn new(origin: i64) -> Self {
-        Self { origin, written: 0, drift: 0.0 }
+        Self {
+            origin,
+            written: 0,
+            drift: 0.0,
+        }
     }
 
     /// QPC time of the next sample to be returned.

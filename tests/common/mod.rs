@@ -21,7 +21,11 @@ impl Drop for TempDir {
     }
 }
 
-pub const FORMAT: Format = Format { width: 1920, height: 1080, fps: 60 };
+pub const FORMAT: Format = Format {
+    width: 1920,
+    height: 1080,
+    fps: 60,
+};
 /// 1024 samples at 48 kHz.
 pub const AAC: i64 = 1024 * S / 48_000;
 
@@ -55,9 +59,23 @@ pub fn feed(w: &mut BufferWriter, start: i64, from: i64, to: i64) {
     for n in from * 60..to * 60 {
         let time = n * S / 60;
         let key = n % 60 == 0;
-        w.push(&Packet { kind: Kind::Video, time: start + time, duration: S / 60, key, data: picture(n as u32, key) }).unwrap();
+        w.push(&Packet {
+            kind: Kind::Video,
+            time: start + time,
+            duration: S / 60,
+            key,
+            data: picture(n as u32, key),
+        })
+        .unwrap();
         while sound * AAC <= time {
-            w.push(&Packet { kind: Kind::Audio, time: start + sound * AAC, duration: AAC, key: true, data: vec![0x21, 0x10, 0x05] }).unwrap();
+            w.push(&Packet {
+                kind: Kind::Audio,
+                time: start + sound * AAC,
+                duration: AAC,
+                key: true,
+                data: vec![0x21, 0x10, 0x05],
+            })
+            .unwrap();
             sound += 1;
         }
     }

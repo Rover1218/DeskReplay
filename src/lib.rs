@@ -4,6 +4,8 @@ pub mod audio_clock;
 pub mod buffer;
 pub mod clip;
 pub mod h264;
+pub mod mixer;
 pub mod mp4;
 pub mod pacer;
 pub mod packet;
+pub mod win;
