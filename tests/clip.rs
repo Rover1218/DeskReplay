@@ -99,3 +99,14 @@ fn sound_stored_in_the_file_before_its_picture_is_kept() {
         "the sound at 10.0 s"
     );
 }
+
+#[test]
+fn a_saved_clip_reports_its_length_from_the_header() {
+    let dir = TempDir::new("length");
+    let w = record(&dir.0, 0, 40, 300 * S);
+    let out = dir.0.join("clip.mp4");
+    let saved = save_last(&w.files(), 30 * S, &out).unwrap();
+    let seconds = deskreplay::library::duration(&out).unwrap();
+    let expected = (saved.end - saved.start) as f64 / S as f64;
+    assert!((seconds - expected).abs() < 0.01, "{seconds} vs {expected}");
+}

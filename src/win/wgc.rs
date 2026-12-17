@@ -36,7 +36,13 @@ pub struct Wgc {
 }
 
 impl Wgc {
-    pub fn start(gpu: &Gpu, monitor: HMONITOR, fps: u32, refresh: u32) -> Result<Self> {
+    pub fn start(
+        gpu: &Gpu,
+        monitor: HMONITOR,
+        fps: u32,
+        refresh: u32,
+        cursor: bool,
+    ) -> Result<Self> {
         let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(monitor)? };
         let dxgi: IDXGIDevice = gpu.device.cast()?;
@@ -55,6 +61,8 @@ impl Wgc {
         }))?;
         let session = pool.CreateCaptureSession(&item)?;
         let border = hide_border(&session);
+        // Windows before 2004 always shows the pointer.
+        let _ = session.SetIsCursorCaptureEnabled(cursor);
         // Older Windows versions cannot limit the rate; the pacer still does.
         let _ = session.SetMinUpdateInterval(interval(fps, refresh));
         session.StartCapture()?;

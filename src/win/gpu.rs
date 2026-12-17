@@ -52,6 +52,15 @@ impl Gpu {
         Err(E_FAIL.into())
     }
 
+    /// Opens `adapter` for recording `monitor`. The screen's output is only found when this
+    /// chip drives it, which Desktop Duplication needs.
+    pub fn for_chip(adapter: IDXGIAdapter1, monitor: HMONITOR, size: (u32, u32)) -> Result<Self> {
+        let output = (0..)
+            .map_while(|i| unsafe { adapter.EnumOutputs(i) }.ok())
+            .find(|o| unsafe { o.GetDesc() }.is_ok_and(|d| d.Monitor == monitor));
+        Self::open(adapter, output, size)
+    }
+
     /// The chip Windows picks for games: the fast one on a laptop with two.
     pub fn game_adapter() -> Result<IDXGIAdapter1> {
         let factory: IDXGIFactory6 = unsafe { CreateDXGIFactory1()? };

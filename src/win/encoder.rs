@@ -3,7 +3,7 @@
 
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL};
+use windows::Win32::Foundation::{E_FAIL, E_NOTIMPL, LUID};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
@@ -148,18 +148,6 @@ fn tune(control: &ICodecAPI, s: Settings) {
     // Keyframes are forced by time, so the encoder's own count must not interfere.
     set(&CODECAPI_AVEncMPVGOPSize, VARIANT::from(s.fps * 10));
     set(&CODECAPI_AVLowLatencyMode, VARIANT::from(s.low_delay));
-    if let Ok(v) = std::env::var("DR_SPEED") {
-        set(
-            &CODECAPI_AVEncCommonQualityVsSpeed,
-            VARIANT::from(v.parse::<u32>().unwrap_or(0)),
-        );
-    }
-    if let Ok(v) = std::env::var("DR_REFS") {
-        set(
-            &CODECAPI_AVEncVideoMaxNumRefFrame,
-            VARIANT::from(v.parse::<u32>().unwrap_or(1)),
-        );
-    }
 }
 
 fn set_types(mft: &IMFTransform, s: Settings) -> Result<()> {
@@ -216,6 +204,20 @@ pub fn next_event(events: &IMFMediaEventGenerator) -> Result<Event> {
 }
 
 fn hardware_encoders(gpu: &Gpu) -> Result<Vec<IMFActivate>> {
+    let luid = unsafe { gpu.adapter.GetDesc1()?.AdapterLuid };
+    encoders_on(luid)
+}
+
+/// The names of the H.264 hardware encoders of one graphics chip.
+pub fn hardware_encoder_names(luid: LUID) -> Vec<String> {
+    encoders_on(luid)
+        .unwrap_or_default()
+        .iter()
+        .map(friendly_name)
+        .collect()
+}
+
+fn encoders_on(luid: LUID) -> Result<Vec<IMFActivate>> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
@@ -225,7 +227,6 @@ fn hardware_encoders(gpu: &Gpu) -> Result<Vec<IMFActivate>> {
         guidSubtype: MFVideoFormat_H264,
     };
     unsafe {
-        let luid = gpu.adapter.GetDesc1()?.AdapterLuid;
         let mut attributes = None;
         MFCreateAttributes(&mut attributes, 1)?;
         let attributes: IMFAttributes = attributes.ok_or(E_FAIL)?;

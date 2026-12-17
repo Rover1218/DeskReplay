@@ -53,6 +53,17 @@ fn graphics(gpu: &Gpu, group: DXGI_MEMORY_SEGMENT_GROUP) -> Result<u64> {
     Ok(info.CurrentUsage)
 }
 
+/// This program's private memory and the part of it in RAM, without asking the graphics chip.
+pub fn process_memory() -> (u64, u64) {
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX2::default();
+    let size = size_of_val(&counters) as u32;
+    let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut counters).cast(), size) };
+    (
+        counters.PrivateUsage as u64,
+        counters.PrivateWorkingSetSize as u64,
+    )
+}
+
 /// Processor time used so far by all threads, in 100 ns units.
 pub fn processor_time() -> Result<i64> {
     let (mut created, mut ended, mut kernel, mut user) = Default::default();

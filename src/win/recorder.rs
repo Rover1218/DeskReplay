@@ -29,7 +29,6 @@ use crate::buffer::{BufferWriter, Format};
 use crate::pacer::{Grid, Pacer};
 use crate::packet::TICKS_PER_SECOND;
 
-const MAX_HEIGHT: u32 = 1080;
 const POLL: Duration = Duration::from_millis(50);
 /// A still screen gets its last picture repeated this often.
 const REPEAT_AFTER: i64 = TICKS_PER_SECOND;
@@ -52,6 +51,9 @@ pub struct Options {
     pub low_delay: bool,
     pub sound: SoundOptions,
     pub pictures_in_flight: usize,
+    /// Size of the recorded pictures.
+    pub size: (u32, u32),
+    pub show_cursor: bool,
     pub keep: i64,
     pub dir: PathBuf,
 }
@@ -74,7 +76,7 @@ enum Message {
     Stop,
 }
 
-type Store = Arc<Mutex<BufferWriter>>;
+pub type Store = Arc<Mutex<BufferWriter>>;
 type Slots = Arc<Vec<AnyThread<ID3D11Texture2D>>>;
 type Outcome<T = ()> = Result<T, String>;
 
@@ -85,16 +87,6 @@ pub fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn because<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> String {
     move |e| format!("{what}: {e}")
-}
-
-/// Monitor size, shrunk to at most 1080 high and even in both directions.
-pub fn clip_size((w, h): (u32, u32)) -> (u32, u32) {
-    let (w, h) = if h > MAX_HEIGHT {
-        (w * MAX_HEIGHT / h, MAX_HEIGHT)
-    } else {
-        (w, h)
-    };
-    (w & !1, h & !1)
 }
 
 pub struct Recorder {
@@ -113,7 +105,7 @@ pub struct Recorder {
 
 impl Recorder {
     pub fn start(gpu: &Gpu, monitor: HMONITOR, options: Options) -> Outcome<Self> {
-        let size = clip_size(gpu.size);
+        let size = options.size;
         let settings = Settings {
             size,
             fps: options.fps,
@@ -353,7 +345,7 @@ impl CaptureJob {
         let o = &self.options;
         Ok(match o.source {
             SourceKind::Wgc => {
-                let wgc = Wgc::start(&self.gpu, self.monitor, o.fps, o.refresh)?;
+                let wgc = Wgc::start(&self.gpu, self.monitor, o.fps, o.refresh, o.show_cursor)?;
                 *lock(&self.border) = wgc.border.clone();
                 Box::new(wgc)
             }
@@ -434,26 +426,5 @@ fn sleep_until(time: i64) {
             WaitForSingleObject(timer, 100);
         }
         let _ = CloseHandle(timer);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::clip_size;
-
-    #[test]
-    fn keeps_a_full_hd_screen_as_it_is() {
-        assert_eq!(clip_size((1920, 1080)), (1920, 1080));
-    }
-
-    #[test]
-    fn shrinks_bigger_screens_and_keeps_their_shape() {
-        assert_eq!(clip_size((3840, 2160)), (1920, 1080));
-        assert_eq!(clip_size((2560, 1600)), (1728, 1080));
-    }
-
-    #[test]
-    fn makes_odd_sizes_even() {
-        assert_eq!(clip_size((1367, 769)), (1366, 768));
     }
 }

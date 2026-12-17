@@ -3,6 +3,7 @@
 pub mod aac;
 pub mod audio;
 pub mod capture;
+pub mod detect;
 pub mod duplication;
 pub mod encoder;
 pub mod gpu;

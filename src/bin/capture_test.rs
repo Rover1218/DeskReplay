@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use deskreplay::clip::save_last;
 use deskreplay::mixer::Volumes;
 use deskreplay::packet::TICKS_PER_SECOND;
+use deskreplay::plan::output_size;
 use deskreplay::win::audio::SoundOptions;
 use deskreplay::win::gpu::{Gpu, primary_monitor};
 use deskreplay::win::metrics::{Memory, processor_time};
@@ -78,6 +79,8 @@ fn parse() -> Result<Args, String> {
             mic_muted: Arc::default(),
         },
         pictures_in_flight: 4,
+        size: (0, 0),
+        show_cursor: true,
         keep: i64::from(save + 20) * TICKS_PER_SECOND,
         dir,
     };
@@ -124,7 +127,11 @@ fn run() -> Result<(), String> {
     let before = Memory::now(&gpu).map_err(|e| e.to_string())?;
     let cpu_start = processor_time().map_err(|e| e.to_string())?;
     let started = Instant::now();
-    let recorder = Recorder::start(&gpu, monitor, args.options.clone())?;
+    let options = Options {
+        size: output_size(gpu.size, 1080),
+        ..args.options.clone()
+    };
+    let recorder = Recorder::start(&gpu, monitor, options)?;
     println!("encoder: {}", recorder.encoder);
 
     let mut peak = before;

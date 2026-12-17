@@ -1,0 +1,98 @@
+//! For checking the window's look while building it: `--snapshot DIR` saves a picture of each
+//! page of DeskReplay's own window, then quits. It draws only this window, never the screen.
+
+use std::cell::RefCell;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject,
+};
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
+
+pub const STEP_MS: u32 = 2500;
+const PAGES: usize = 5;
+
+thread_local! {
+    static PLAN: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
+}
+
+pub fn begin(dir: PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    PLAN.with(|p| *p.borrow_mut() = Some((dir, 0)));
+}
+
+/// Saves the page now shown; returns the next page to show, or `None` when all are saved.
+pub fn step(window: HWND, page: usize) -> Option<usize> {
+    let (dir, taken) = PLAN.with(|p| p.borrow().clone())?;
+    if let Err(e) = save(window, &dir.join(format!("page-{page}.bmp"))) {
+        super::system::log(&format!("snapshot failed: {e}"));
+    }
+    let taken = taken + 1;
+    PLAN.with(|p| *p.borrow_mut() = Some((dir, taken)));
+    (taken < PAGES).then_some(taken)
+}
+
+fn save(window: HWND, path: &Path) -> std::io::Result<()> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }?;
+    let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+    let header = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: width,
+        biHeight: -height,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let info = BITMAPINFO {
+        bmiHeader: header,
+        ..Default::default()
+    };
+    let pixels = unsafe {
+        let screen = GetDC(None);
+        let dc = CreateCompatibleDC(Some(screen));
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+        let result = bitmap.map(|bitmap| {
+            let old = SelectObject(dc, bitmap.into());
+            let _ = PrintWindow(window, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
+            let _ = GdiFlush();
+            // SAFETY: the section holds width × height 32-bit pixels until DeleteObject below.
+            let copy = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize)
+                .to_vec();
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            copy
+        });
+        let _ = DeleteDC(dc);
+        ReleaseDC(None, screen);
+        result?
+    };
+    write_bmp(path, width, height, pixels)
+}
+
+fn write_bmp(path: &Path, width: i32, height: i32, mut pixels: Vec<u8>) -> std::io::Result<()> {
+    // Windows leaves the alpha bytes at zero; make every pixel solid.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel[3] = 255;
+    }
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let data = pixels.len() as u32;
+    file.write_all(b"BM")?;
+    file.write_all(&(54 + data).to_le_bytes())?;
+    file.write_all(&0u32.to_le_bytes())?;
+    file.write_all(&54u32.to_le_bytes())?;
+    file.write_all(&40u32.to_le_bytes())?;
+    file.write_all(&width.to_le_bytes())?;
+    file.write_all(&(-height).to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&32u16.to_le_bytes())?;
+    file.write_all(&[0; 24])?;
+    file.write_all(&pixels)?;
+    file.flush()
+}

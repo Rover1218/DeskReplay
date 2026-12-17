@@ -2,11 +2,11 @@
 
 use std::time::Duration;
 
+use deskreplay::plan::output_size;
 use deskreplay::win::capture::Source;
 use deskreplay::win::encoder::{Encoder, Event, Settings, next_event};
 use deskreplay::win::gpu::{Converter, Gpu, primary_monitor};
 use deskreplay::win::metrics::Memory;
-use deskreplay::win::recorder::clip_size;
 use deskreplay::win::synthetic::Synthetic;
 use deskreplay::win::{MediaFoundation, use_com, use_real_pixels};
 
@@ -71,7 +71,7 @@ fn main() -> windows::core::Result<()> {
     };
     println!("chip: {}", gpu.name);
     show("graphics device", Some(&gpu));
-    let size = clip_size(gpu.size);
+    let size = output_size(gpu.size, 1080);
     let converter = Converter::new(&gpu, gpu.size, size)?;
     show("colour converter", Some(&gpu));
     let slots: Vec<_> = (0..4).map(|_| gpu.nv12(size)).collect::<Result<_, _>>()?;
