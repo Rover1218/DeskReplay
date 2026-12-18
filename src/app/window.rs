@@ -22,10 +22,10 @@ use super::engine::{Engine, Status};
 use super::look::{self, Fonts, Kind, scale};
 use super::scene::{
     self, At, CARD_GAP, CLIPS, CLIPS_HEADING, Card, Footer, HEADING_H, HEIGHT, HERO, LIST, NAV_W,
-    PAD, Page, ROW_H, Row, SIDE_W, SIDE_X, TOP, Tone, W, WIDTH, X,
+    PAD, Page, ROW_H, Row, SIDE_W, SIDE_X, TOP, Tone, UPDATE, W, WIDTH, X,
 };
 use super::ui::{self, Builder, plain_name};
-use super::{combo, sample, shortcut, theme, when};
+use super::{combo, sample, shortcut, store, theme, update, when};
 
 pub const WM_REPORT: u32 = WM_APP + 10;
 
@@ -35,14 +35,16 @@ pub const PAGE_SOUND: usize = 2;
 pub const PAGE_KEYS: usize = 3;
 pub const PAGE_SAVING: usize = 4;
 pub const PAGE_PC: usize = 5;
+pub const PAGE_ABOUT: usize = 6;
 /// The side menu: names and icons from the Segoe icon font.
-const NAV: [(&str, char); 6] = [
+const NAV: [(&str, char); 7] = [
     ("Home", '\u{E80F}'),
     ("Video", '\u{E714}'),
     ("Sound", '\u{E767}'),
     ("Hotkeys", '\u{E765}'),
     ("Saving", '\u{E8B7}'),
     ("This PC", '\u{E7F4}'),
+    ("About", '\u{E946}'),
 ];
 const QUIT_GLYPH: char = '\u{E7E8}';
 
@@ -64,6 +66,9 @@ pub const ID_REFRESH: i32 = 1501;
 pub const ID_APPLY: i32 = 1600;
 pub const ID_UNDO: i32 = 1601;
 pub const ID_QUIT: i32 = 1602;
+/// Looks for a newer version, or puts the one that is ready in place.
+pub const ID_LOOK: i32 = 1650;
+pub const ID_UPDATE: i32 = 1651;
 /// Any setting control; changes to it offer Apply.
 pub const ID_SETTING: i32 = 1700;
 
@@ -87,6 +92,7 @@ const PAUSE_KEY_NOTE: &str = "Stops recording until pressed again.";
 const MUTE_KEY_NOTE: &str = "Silences the microphone in clips.";
 const LENGTH_ROW: At = (PAGE_SAVING, 0, 0);
 const FOLDER_ROW: At = (PAGE_SAVING, 0, 1);
+const NEWEST_ROW: At = (PAGE_ABOUT, 1, 1);
 
 const KEYS_TIP: &str = "Click a box, then press the keys, such as Alt and F10 together. Esc \
                         leaves it as it was and Backspace clears it. Keys need Ctrl, Shift or \
@@ -140,9 +146,17 @@ struct Saving {
     autostart: HWND,
 }
 
+/// What the About page has for updates, except in the Store's copy.
+struct Updating {
+    by_itself: HWND,
+    look: HWND,
+}
+
 pub struct MainWindow {
     pub hwnd: HWND,
     nav: Vec<HWND>,
+    /// In the side menu while a newer version is ready.
+    update: HWND,
     /// The controls of each page, shown only with it.
     pages: Vec<Vec<HWND>>,
     home: Home,
@@ -157,6 +171,7 @@ pub struct MainWindow {
     mics: Vec<Device>,
     keys: Keys,
     saving: Saving,
+    updating: Option<Updating>,
     pub folder: Option<PathBuf>,
     /// Undo and Apply, in the bar that shows when there are changes.
     bar: [HWND; 2],
@@ -596,6 +611,49 @@ fn create_pc(b: &Builder) -> (Page, Vec<HWND>) {
     (page, vec![look_again])
 }
 
+/// The version, which people are asked for when they report a problem, and what is done about
+/// newer ones.
+fn create_about(b: &Builder, from_store: bool) -> (Option<Updating>, Page, Vec<HWND>) {
+    let source = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://");
+    let licence = format!("Open source, MIT licence  ·  {source}");
+    let version = concat!("DeskReplay ", env!("CARGO_PKG_VERSION"));
+    let mut stack = Stack::new();
+    stack.card(None, &[(version, &licence)]);
+    if from_store {
+        let note = "They come from the Microsoft Store by themselves.";
+        stack.card(None, &[("Updates", note)]);
+        let footer = stack.footer(SENDS_NOTHING, 40);
+        return (None, stack.page("About", Some(footer)), Vec::new());
+    }
+    let switch_note = "Every hour, on GitHub. You say when to install one.";
+    stack.card(
+        Some("Updates"),
+        &[("Look for updates", switch_note), ("Newest version", "")],
+    );
+    let (x, middle) = stack.control(0, TOGGLE_W);
+    let by_itself = b.toggle((x, middle, TOGGLE_W), ID_SETTING);
+    let (x, middle) = stack.control(1, 112);
+    let place = (x, middle - 16, 112, 32);
+    let look = b.owner(Kind::Standard, "Look now", place, ID_LOOK, None);
+    let footer = stack.footer(
+        &format!("{SENDS_NOTHING} Looking for updates only fetches files from GitHub."),
+        40,
+    );
+    let updating = Updating { by_itself, look };
+    let page = stack.page("About", Some(footer));
+    (Some(updating), page, vec![by_itself, look])
+}
+
+const SENDS_NOTHING: &str = "DeskReplay sends nothing about you, your PC or your clips.";
+
+/// Hidden until a newer version is ready.
+fn create_update(b: &Builder) -> HWND {
+    let update = b.owner(Kind::Primary, "Update", UPDATE, ID_UPDATE, None);
+    look::set_on_page(update);
+    ui::show(update, false);
+    update
+}
+
 fn create_bar(b: &Builder) -> [HWND; 2] {
     let (x, y, w, h) = scene::BAR;
     let top = y + (h - 34) / 2;
@@ -635,6 +693,8 @@ impl MainWindow {
         let (keys, keys_page, keys_controls) = create_keys(&b);
         let (saving, saving_page, saving_controls) = create_saving(&b);
         let (pc_page, pc_controls) = create_pc(&b);
+        let (updating, about_page, about_controls) = create_about(&b, store::is_store_copy());
+        let update = create_update(&b);
         let bar = create_bar(&b);
         let pages = vec![
             home_page,
@@ -643,11 +703,13 @@ impl MainWindow {
             keys_page,
             saving_page,
             pc_page,
+            about_page,
         ];
         scene::install(Some(scene::Scene::new(hwnd, dpi, fonts, pages)));
         let mut window = Self {
             hwnd,
             nav,
+            update,
             pages: vec![
                 home_controls,
                 video_controls,
@@ -655,6 +717,7 @@ impl MainWindow {
                 keys_controls,
                 saving_controls,
                 pc_controls,
+                about_controls,
             ],
             home,
             list,
@@ -667,6 +730,7 @@ impl MainWindow {
             mics: found.mics,
             keys,
             saving,
+            updating,
             folder: settings.clips_folder.clone(),
             bar,
         };
@@ -778,6 +842,9 @@ impl MainWindow {
         look::set_on(v.badge, s.badge);
         look::set_on(v.sound, s.save_sound);
         look::set_on(v.autostart, s.start_with_windows);
+        if let Some(updating) = &self.updating {
+            look::set_on(updating.by_itself, s.look_for_updates);
+        }
         self.folder = s.clips_folder.clone();
         self.refresh_derived(s);
         self.set_dirty(false);
@@ -873,6 +940,10 @@ impl MainWindow {
             start_with_windows: look::is_on(saving.autostart),
             badge: look::is_on(saving.badge),
             save_sound: look::is_on(saving.sound),
+            look_for_updates: self
+                .updating
+                .as_ref()
+                .map_or(base.look_for_updates, |u| look::is_on(u.by_itself)),
         }
         .corrected()
     }
@@ -964,6 +1035,31 @@ impl MainWindow {
         ui::set_text(self.home.pause, pause);
         let (_, in_ram) = deskreplay::win::metrics::process_memory();
         scene::set_memory(format!("Using {} of RAM", size_text(in_ram)));
+    }
+
+    /// Shows where updates stand: in the side menu when one is ready, and on the About page.
+    pub fn refresh_update(&self, status: &update::Status) {
+        let ready = match status {
+            update::Status::Ready(version) => Some(version),
+            _ => None,
+        };
+        if let Some(version) = ready {
+            ui::set_text(self.update, &format!("Update to {version}"));
+        }
+        ui::show(self.update, ready.is_some());
+        let Some(updating) = &self.updating else {
+            return;
+        };
+        let words = status.words(std::time::SystemTime::now());
+        scene::set_row(NEWEST_ROW, Some(&words), None);
+        let action = if ready.is_some() {
+            "Update now"
+        } else {
+            "Look now"
+        };
+        ui::set_text(updating.look, action);
+        let busy = matches!(status, update::Status::Looking | update::Status::Installing);
+        ui::enable(updating.look, !busy);
     }
 
     pub fn refresh_clips(&mut self, folder: &std::path::Path, select: Option<&std::path::Path>) {

@@ -7,7 +7,6 @@ use std::time::Duration;
 use deskreplay::plan::{Chip, Method, Plan, Screen};
 use deskreplay::win::{audio, detect};
 
-use super::store;
 use super::ui::plain_name;
 
 /// How long chip use is measured for.
@@ -79,7 +78,6 @@ pub fn build(plan: Option<&Plan>, state: &str) -> Vec<Section> {
         chips_found(&chips, &screens),
         screens_found(&screens, &chips, detect::wgc_supported()),
         sound(speakers.as_deref(), &mics),
-        about(store::is_store_copy()),
     ]
 }
 
@@ -216,17 +214,6 @@ fn sound(speakers: Option<&str>, mics: &[(String, bool)]) -> Section {
     Section::new("Sound", lines)
 }
 
-/// The version, which people are asked for when they report a problem.
-fn about(from_store: bool) -> Section {
-    let title = concat!("DeskReplay ", env!("CARGO_PKG_VERSION"));
-    let source = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://");
-    let mut parts = vec!["Open source, MIT licence", source];
-    if from_store {
-        parts.insert(0, "From the Microsoft Store");
-    }
-    Section::new("About", vec![Line::new(title, parts.join(DOT))])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,23 +285,6 @@ mod tests {
         assert_eq!(section.lines.len(), 1, "what works needs no line");
         let old = screens_found(&screens(), &chips(), false);
         assert!(old.lines[1].note.starts_with("Not available"));
-    }
-
-    #[test]
-    fn the_version_and_where_it_came_from_are_shown() {
-        let line = &about(false).lines[0];
-        assert_eq!(
-            line.title,
-            concat!("DeskReplay ", env!("CARGO_PKG_VERSION"))
-        );
-        assert!(line.note.contains("MIT licence"), "{}", line.note);
-        assert!(
-            line.note.ends_with("github.com/Rover1218/DeskReplay"),
-            "{}",
-            line.note
-        );
-        let store = &about(true).lines[0];
-        assert!(store.note.starts_with("From the Microsoft Store"));
     }
 
     #[test]

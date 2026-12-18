@@ -36,6 +36,10 @@ pub fn app_dir() -> PathBuf {
 
 /// `%LOCALAPPDATA%\DeskReplay`, or the Store copy's own folder.
 fn usual_dir() -> PathBuf {
+    // Tests never write into the folder of the copy that somebody uses on this PC.
+    if cfg!(test) {
+        return std::env::temp_dir().join("deskreplay-tests");
+    }
     store::folder().unwrap_or_else(|| local_data().join("DeskReplay"))
 }
 
@@ -48,6 +52,8 @@ pub fn local_data() -> PathBuf {
 
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const BUFFER_FOLDER: &str = "buffer";
+/// A newer version, fetched and not yet in place.
+pub const UPDATE_FOLDER: &str = "update";
 /// Where a test copy keeps clips, or anybody whose Windows names no such folder.
 pub const VIDEOS: &str = "Videos";
 const LOG_FILE: &str = "log.txt";
@@ -232,13 +238,15 @@ pub fn log(message: &str) {
     }
 }
 
-/// Deletes what the app keeps in `dir`: settings, log and buffer. Anything else in there, such
+/// Deletes what the app keeps in `dir`: settings, log, buffer and updates. Anything else in there, such
 /// as clips the person chose to keep in it, stays.
 pub fn remove_data(dir: &Path) -> std::io::Result<()> {
     for file in [SETTINGS_FILE, LOG_FILE, OLD_LOG_FILE, RUNNING_FILE] {
         fine_if_missing(std::fs::remove_file(dir.join(file)))?;
     }
-    fine_if_missing(std::fs::remove_dir_all(dir.join(BUFFER_FOLDER)))?;
+    for folder in [BUFFER_FOLDER, UPDATE_FOLDER] {
+        fine_if_missing(std::fs::remove_dir_all(dir.join(folder)))?;
+    }
     // Only goes if it is empty now.
     let _ = std::fs::remove_dir(dir);
     Ok(())
@@ -254,6 +262,12 @@ pub fn fine_if_missing(result: std::io::Result<()>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_write_nothing_into_the_real_folder() {
+        let real = local_data().join("DeskReplay");
+        assert!(!app_dir().starts_with(real), "{}", app_dir().display());
+    }
 
     #[test]
     fn a_test_copy_never_uses_the_real_clips_folder() {
@@ -274,6 +288,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deskreplay-data-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("buffer").join("run-1")).unwrap();
         std::fs::write(dir.join("buffer").join("run-1").join("0.seg"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("update")).unwrap();
+        std::fs::write(dir.join("update").join("update.json"), "x").unwrap();
         for file in [
             "settings.json",
             "log.txt",

@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 PROGRAM = TARGET / "release" / "deskreplay.exe"
-PAGES = ["home", "video", "sound", "hotkeys", "saving", "pc"]
+PAGES = ["home", "video", "sound", "hotkeys", "saving", "pc", "about"]
 # The badges that snapshot.rs makes before those of the clips.
 OTHER_BADGES = ["sample", "plain", "paused", "muted", "problem"]
 # Made-up clips: folder, minutes ago, seconds, MB.

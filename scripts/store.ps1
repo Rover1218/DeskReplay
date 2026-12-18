@@ -8,6 +8,13 @@
 #   Get-AppxPackage Rover1218.DeskReplay | Remove-AppxPackage
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
+# The owner's Rust; elsewhere the usual one is used.
+if (Test-Path 'E:\Rust\cargo\bin') {
+    $env:RUSTUP_HOME = 'E:\Rust\rustup'; $env:CARGO_HOME = 'E:\Rust\cargo'
+    $env:Path = "E:\Rust\cargo\bin;$env:Path"
+}
+# The address for trying updates must never end up in what people get.
+Remove-Item Env:DESKREPLAY_FEED -ErrorAction SilentlyContinue
 
 function Step([string]$what, [scriptblock]$do) {
     Write-Host "== $what"

@@ -21,7 +21,7 @@ use super::badge::{self, Face, Message};
 pub const STEP_MS: u32 = 2500;
 /// The pages after the first. That one comes again at the end, because it shows how much RAM
 /// the app uses, and that settles only some seconds after the start.
-const NEXT: [usize; 6] = [1, 2, 3, 4, 5, 0];
+const NEXT: [usize; 7] = [1, 2, 3, 4, 5, 6, 0];
 
 thread_local! {
     static PLAN: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };

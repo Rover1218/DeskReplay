@@ -24,6 +24,7 @@ mod system;
 mod theme;
 mod tray;
 mod ui;
+mod update;
 mod when;
 mod window;
 
@@ -59,6 +60,7 @@ use windows::core::{PCWSTR, w};
 use engine::{Engine, Notice, Status};
 use shortcut::modifiers;
 use tray::{Item, Light, Tray};
+use update::{Finished, News, Updates};
 use window::{Choices, MainWindow};
 
 /// The names that make the app one of a kind: the locks held while it or its setup runs, and
@@ -109,6 +111,7 @@ const MENU_PAUSE: u32 = 110;
 const MENU_MUTE: u32 = 111;
 const MENU_OPEN: u32 = 120;
 const MENU_FOLDER: u32 = 121;
+const MENU_UPDATE: u32 = 122;
 const MENU_QUIT: u32 = 130;
 
 /// Tray icon events in the low word of the message (Shell_NotifyIcon version 4).
@@ -152,6 +155,7 @@ struct App {
     last_app: (u32, Option<detect::App>),
     /// The clip being renamed, kept by path because the list can refill during the edit.
     renaming: Option<PathBuf>,
+    updates: Updates,
 }
 
 /// What came of asking Windows for the hotkeys.
@@ -189,6 +193,9 @@ pub fn run() -> i32 {
     use_real_pixels();
     std::panic::set_hook(Box::new(|info| system::log(&format!("crash: {info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == update::LOOK) {
+        return update::look();
+    }
     let program = std::env::current_exe().unwrap_or_default();
     // Windows installs and removes the Store's copy itself.
     let job = if store::is_store_copy() {
@@ -348,6 +355,7 @@ fn start_app(host: HWND) {
     tray.add(Light::Paused, &tip);
     let mut engine = Engine::new(settings, host);
     engine.start();
+    let (updates, updated) = Updates::begin();
     let app = App {
         host,
         engine,
@@ -363,6 +371,7 @@ fn start_app(host: HWND) {
         told_about_tray: false,
         last_app: (0, None),
         renaming: None,
+        updates,
     };
     let mut warnings = Vec::new();
     if crashed {
@@ -373,6 +382,9 @@ fn start_app(host: HWND) {
     warnings.extend(app.keys.problems.iter().cloned());
     if !warnings.is_empty() {
         app.tray.balloon("DeskReplay", &warnings.join("\n"), true);
+    }
+    if let Some(how) = updated {
+        app.tell_updated(how);
     }
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     unsafe { SetTimer(Some(host), TICK, TICK_MS, None) };
@@ -507,6 +519,44 @@ impl App {
         }
         if let Some(window) = &mut self.window {
             window.refresh_status(&self.engine, &self.keys.own);
+            window.refresh_update(&self.updates.status());
+        }
+    }
+
+    /// Once a second: looks for a newer version when it is time to, and tells what came of it.
+    fn follow_updates(&mut self) {
+        let by_itself = self.engine.settings.look_for_updates;
+        let played = || detect::is_full_screen(unsafe { GetForegroundWindow() });
+        match self.updates.tick(by_itself, played) {
+            Some(News::Ready(version)) => self.badge(badge::Message::new(
+                badge::Face::Symbol(badge::UPDATE),
+                &format!("DeskReplay {version} is ready"),
+                "Click here, then “Update”.",
+            )),
+            Some(News::NotInstalled) => self.alert(
+                "DeskReplay was not updated",
+                "This version keeps recording. Try the update again later.",
+            ),
+            None => {}
+        }
+    }
+
+    /// Tells how an update went, at the start after it.
+    fn tell_updated(&self, how: Finished) {
+        system::log(match how {
+            Finished::New => "the update worked",
+            Finished::Not => "the update did not work",
+        });
+        match how {
+            Finished::New => self.badge(badge::Message::new(
+                badge::Face::Symbol(badge::UPDATE),
+                "DeskReplay is updated",
+                concat!("Version ", env!("CARGO_PKG_VERSION"), " is recording."),
+            )),
+            Finished::Not => self.alert(
+                "DeskReplay was not updated",
+                "The version before is recording again. Try the update again later.",
+            ),
         }
     }
 
@@ -660,7 +710,16 @@ impl App {
             checked: false,
             enabled: true,
         };
-        items.extend([open, folder, Item::Separator, quit]);
+        items.extend([open, folder, Item::Separator]);
+        if let update::Status::Ready(version) = self.updates.status() {
+            items.push(Item::Command {
+                id: MENU_UPDATE,
+                text: format!("Update to {version}"),
+                checked: false,
+                enabled: true,
+            });
+        }
+        items.push(quit);
         items
     }
 
@@ -777,6 +836,7 @@ impl App {
     fn quit(&mut self) -> Vec<String> {
         // A message shown while quitting runs messages of its own; the timer must not act.
         let _ = unsafe { KillTimer(Some(self.host), TICK) };
+        self.updates.stop();
         let until = Instant::now() + LONGEST_QUIT_WAIT;
         let mut failed = Vec::new();
         while self.engine.is_saving() && Instant::now() < until {
@@ -869,6 +929,7 @@ fn tick(timer: bool) {
         if timer {
             app.watch_foreground();
             app.retry_hotkeys();
+            app.follow_updates();
         }
         let mut notices = app.engine.events();
         if timer {
@@ -921,6 +982,7 @@ fn show_menu(host: HWND) {
         }
         MENU_OPEN => open_window(0),
         MENU_FOLDER => open_clips_folder(),
+        MENU_UPDATE => install_update(),
         MENU_QUIT => quit(),
         _ => {}
     }
@@ -951,6 +1013,36 @@ fn quit() {
         ui::tell(HWND(std::ptr::null_mut()), "DeskReplay", &text);
     }
     unsafe { PostQuitMessage(0) };
+}
+
+/// Puts the newer version in place. Its setup then asks this copy to quit.
+fn install_update() {
+    // This close is no time to tell where the icon is.
+    let told = with_app(|app| std::mem::replace(&mut app.told_about_tray, true));
+    // Changes not applied yet would be lost; the person may also think better of it.
+    close_window(true);
+    if !MAIN.get().is_invalid() {
+        with_app(|app| app.told_about_tray = told.unwrap_or(false));
+        return;
+    }
+    if let Some(Err(why)) = with_app(|app| app.updates.install()) {
+        ui::tell(HWND(std::ptr::null_mut()), "DeskReplay", &why);
+    }
+}
+
+/// The button on the About page: what it does depends on whether a version is ready.
+fn look_or_update() {
+    let ready = with_app(|app| {
+        let ready = matches!(app.updates.status(), update::Status::Ready(_));
+        if !ready {
+            app.updates.look_now();
+            app.refresh();
+        }
+        ready
+    });
+    if ready == Some(true) {
+        install_update();
+    }
 }
 
 fn open_clips_folder() {
@@ -1292,7 +1384,7 @@ fn show_late_clips() {
 
 fn on_command(id: i32) {
     use window::*;
-    let pages = ID_NAV..ID_NAV + PAGE_PC as i32 + 1;
+    let pages = ID_NAV..ID_NAV + PAGE_ABOUT as i32 + 1;
     if pages.contains(&id) {
         show_page((id - ID_NAV) as usize);
         return;
@@ -1326,6 +1418,8 @@ fn on_command(id: i32) {
             });
         }
         ID_QUIT => quit(),
+        ID_LOOK => look_or_update(),
+        ID_UPDATE => install_update(),
         ID_SETTING => settings_changed(),
         _ => {}
     }

@@ -150,12 +150,12 @@ pub struct Settings {
     pub pause_hotkey: Hotkey,
     pub mic_hotkey: Hotkey,
     pub start_with_windows: bool,
-    /// The badge at the top right when a clip is saved. Problems are always told. Before
-    /// version 1.0 this was a Windows notification; who had that off gets no badge either.
-    #[serde(alias = "notify")]
+    /// The badge at the top right when a clip is saved. Problems are always told.
     pub badge: bool,
     /// A short sound when a clip is saved, so it is noticed during a game.
     pub save_sound: bool,
+    /// Looks for a newer version by itself. The Store's copy never does.
+    pub look_for_updates: bool,
 }
 
 pub const FPS_CHOICES: [u32; 2] = [30, 60];
@@ -191,6 +191,7 @@ impl Default for Settings {
             start_with_windows: false,
             badge: true,
             save_sound: true,
+            look_for_updates: true,
         }
     }
 }
@@ -336,13 +337,13 @@ mod tests {
     }
 
     #[test]
-    fn who_had_the_old_notification_off_gets_no_badge() {
+    fn the_badge_is_on_until_it_is_switched_off() {
         let dir = std::env::temp_dir().join(format!("deskreplay-badge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         for (file, badge) in [
-            (r#"{"notify": false}"#, false),
-            (r#"{"notify": true}"#, true),
+            // Windows' notification of the first versions, which is something else.
+            (r#"{"notify": false}"#, true),
             (r#"{"badge": false}"#, false),
             ("{}", true),
         ] {

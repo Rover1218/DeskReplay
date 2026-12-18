@@ -17,5 +17,6 @@ pub mod plan;
 pub mod settings;
 pub mod setup;
 pub mod timeline;
+pub mod update;
 pub mod voice;
 pub mod win;
