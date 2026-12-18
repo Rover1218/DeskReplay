@@ -15,6 +15,11 @@ const SIZES: [u32; 14] = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 25
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/icon.rs");
+    // A RUSTFLAGS variable replaces the flags in .cargo/config.toml.
+    let features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if !features.split(',').any(|f| f == "crt-static") {
+        println!("cargo:warning=without crt-static the exe needs the Visual C++ Redistributable");
+    }
     // The NVIDIA driver only reads this flag if the program exports it.
     println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement");
     // Windows' own files come from its own folder only. The setup file runs from wherever it
@@ -126,9 +131,11 @@ fn version_info() -> Vec<u8> {
     .flat_map(|n: &u32| n.to_le_bytes())
     .collect();
     let strings = [
+        ("CompanyName", "Rover1218"),
         ("FileDescription", "DeskReplay"),
         ("FileVersion", &version),
         ("InternalName", "DeskReplay"),
+        ("LegalCopyright", "\u{a9} 2026 Rover1218. MIT licence."),
         ("OriginalFilename", "DeskReplay.exe"),
         ("ProductName", "DeskReplay"),
         ("ProductVersion", &version),

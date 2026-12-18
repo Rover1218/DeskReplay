@@ -12,6 +12,7 @@ use deskreplay::clip::{SaveError, save_joined};
 use deskreplay::library::{clip_name, folder_name, unique_path};
 use deskreplay::mixer::Volumes;
 use deskreplay::packet::TICKS_PER_SECOND;
+use deskreplay::picture::Picture;
 use deskreplay::plan::{Chip, Method, Plan, Screen, choose};
 use deskreplay::settings::{CaptureChoice, ChipChoice, Settings};
 use deskreplay::timeline::{Front, Timeline};
@@ -66,6 +67,8 @@ pub struct SavedClip {
     pub bytes: u64,
     /// Saved, but the playback check found something wrong.
     pub warning: Option<String>,
+    /// How its last moment looks, small.
+    pub picture: Option<Picture>,
 }
 
 pub enum Event {
@@ -880,6 +883,7 @@ fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> StartR
             system: settings.system_sound,
             mic: settings.mic,
             mic_device: settings.mic_device.clone(),
+            mic_clean: settings.mic_clean,
             volumes: Volumes {
                 system: percent(settings.system_volume),
                 mic: percent(settings.mic_volume),
@@ -929,7 +933,8 @@ fn save_clip(
         other => other,
     }
     .map_err(|e| format!("The clip could not be saved: {e}"))?;
-    let warning = match verify::check(path) {
+    let checked = verify::check(path);
+    let warning = match &checked {
         Ok(c) if !(c.first_picture && c.last_picture) => {
             Some("Some pictures in it could not be decoded.".to_string())
         }
@@ -942,5 +947,6 @@ fn save_clip(
         seconds: (saved.end - saved.start) as f64 / TICKS_PER_SECOND as f64,
         bytes: std::fs::metadata(path).map_or(0, |m| m.len()),
         warning,
+        picture: checked.ok().and_then(|c| c.picture),
     })
 }

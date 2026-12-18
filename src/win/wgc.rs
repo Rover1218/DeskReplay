@@ -10,6 +10,9 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Security::Authorization::AppCapabilityAccess::{
+    AppCapability, AppCapabilityAccessStatus as Access,
+};
 use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
@@ -18,7 +21,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::core::{Interface, Result, factory};
+use windows::core::{HSTRING, Interface, Result, factory};
 
 use super::capture::Source;
 use super::gpu::Gpu;
@@ -84,12 +87,49 @@ fn interval(fps: u32, refresh: u32) -> TimeSpan {
     TimeSpan::from_micros(i64::from(every) * 900_000 / i64::from(refresh))
 }
 
+/// Whether Windows lets this copy of the app record without drawing a yellow border around
+/// the screen. An installed copy always may; the Store's copy needs the person's yes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Border {
+    CanGo,
+    MustAsk,
+    Stays,
+}
+
+pub fn border() -> Border {
+    let name = HSTRING::from("graphicsCaptureWithoutBorder");
+    border_for(AppCapability::Create(&name).and_then(|c| c.CheckAccess()))
+}
+
+fn border_for(access: Result<Access>) -> Border {
+    match access {
+        Ok(Access::UserPromptRequired) => Border::MustAsk,
+        Ok(Access::DeniedByUser | Access::DeniedBySystem | Access::NotDeclaredByApp) => {
+            Border::Stays
+        }
+        // Allowed, or a Windows that does not know the question.
+        _ => Border::CanGo,
+    }
+}
+
+/// Lets Windows ask whether the border may go, and waits for the answer, however long that
+/// takes: never call it where recording or a window would wait.
+pub fn ask_to_hide_border() -> bool {
+    GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
+        .and_then(|answer| answer.join())
+        .is_ok_and(|answer| answer == Access::Allowed)
+}
+
 fn hide_border(session: &GraphicsCaptureSession) -> String {
-    let access = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless)
-        .and_then(|a| a.join());
+    let access = border();
+    if access != Border::CanGo {
+        return format!("permission {access:?}, so it is shown");
+    }
+    // Answered at once, since the permission is there.
+    let granted = ask_to_hide_border();
     let asked = session.SetIsBorderRequired(false);
     format!(
-        "permission {access:?}, hiding it {asked:?}, border still required {:?}",
+        "permission {granted}, hiding it {asked:?}, border still required {:?}",
         session.IsBorderRequired()
     )
 }
@@ -121,5 +161,22 @@ impl Drop for Wgc {
     fn drop(&mut self) {
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_question_still_open_is_asked() {
+        assert_eq!(border_for(Ok(Access::UserPromptRequired)), Border::MustAsk);
+        assert_eq!(border_for(Ok(Access::Allowed)), Border::CanGo);
+        assert_eq!(border_for(Ok(Access::DeniedByUser)), Border::Stays);
+        assert_eq!(
+            border_for(Err(E_FAIL.into())),
+            Border::CanGo,
+            "older Windows"
+        );
     }
 }

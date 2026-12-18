@@ -32,6 +32,12 @@ const LONGEST_CLOSE: Duration = Duration::from_secs(90);
 const FILE_TRIES: u32 = 20;
 const FILE_WAIT: Duration = Duration::from_millis(250);
 
+/// The app's own licence and those of the libraries in it, which ask to go along with it.
+const LICENCES: [&str; 2] = [
+    include_str!("../../LICENSE"),
+    include_str!("../../THIRD-PARTY-NOTICES.txt"),
+];
+
 /// Where the app goes.
 pub struct Places {
     pub program: PathBuf,
@@ -69,6 +75,11 @@ impl Places {
         self.program.parent().unwrap_or(&self.program)
     }
 
+    /// Lies beside the program.
+    fn licences(&self) -> PathBuf {
+        self.folder().join("Licences.txt")
+    }
+
     pub fn installed(&self) -> bool {
         self.program.is_file()
     }
@@ -82,16 +93,12 @@ pub fn install(
     start_with_windows: bool,
     answers: Option<&Answers>,
 ) -> Result<(), String> {
-    let saved = super::settings_path();
     let in_use = places
         .installed()
-        .then(|| Settings::load(&saved).clips_folder)
+        .then(|| Settings::load(&super::settings_path()).clips_folder)
         .flatten();
     if let Some(folder) = answers.and_then(|a| new_folder(a, in_use.as_deref())) {
-        try_folder(folder).map_err(|e| {
-            let folder = folder.display();
-            format!("Clips cannot be saved in {folder}. Choose another folder. ({e})")
-        })?;
+        check_folder(folder)?;
     }
     let closed = close_running(places)?;
     let result = put_in_place(places, start_with_windows, answers);
@@ -104,6 +111,16 @@ pub fn install(
     result
 }
 
+/// For the Store's copy, which Windows has put in its place: only keeps the answers. Saved
+/// last, because their file says that the person was asked.
+pub fn begin(start_with_windows: bool, answers: &Answers) -> Result<(), String> {
+    if let Some(folder) = new_folder(answers, None) {
+        check_folder(folder)?;
+    }
+    startup::set_for_this_copy(start_with_windows).map_err(startup_words)?;
+    keep_answers(answers)
+}
+
 fn put_in_place(
     places: &Places,
     start_with_windows: bool,
@@ -114,14 +131,23 @@ fn put_in_place(
         copy_program(&this, &places.program)
             .map_err(|e| format!("The app could not be copied into place: {e}"))?;
     }
+    std::fs::write(places.licences(), LICENCES.join("\n"))
+        .map_err(|e| format!("The file with the licences could not be written: {e}"))?;
     if let Some(answers) = answers {
-        save_answers(answers, &super::settings_path())
-            .map_err(|e| format!("Your choices could not be saved: {e}"))?;
+        keep_answers(answers)?;
     }
     make_shortcut(places).map_err(|e| format!("The Start menu entry failed: {}", e.message()))?;
     list_in_settings(places).map_err(|e| format!("Windows' list of apps refused it: {e}"))?;
-    startup::set(&places.program, start_with_windows)
-        .map_err(|e| format!("“Start with Windows” could not be set: {e}"))
+    startup::set(&places.program, start_with_windows).map_err(startup_words)
+}
+
+fn startup_words(why: String) -> String {
+    format!("“Start with Windows” could not be set: {why}")
+}
+
+fn keep_answers(answers: &Answers) -> Result<(), String> {
+    save_answers(answers, &super::settings_path())
+        .map_err(|e| format!("Your choices could not be saved: {e}"))
 }
 
 /// Takes the app away: all but the person's clips.
@@ -246,6 +272,13 @@ fn save_answers(answers: &Answers, saved: &Path) -> io::Result<()> {
     answers.put_in(Settings::load(saved)).save(saved)
 }
 
+fn check_folder(folder: &Path) -> Result<(), String> {
+    try_folder(folder).map_err(|e| {
+        let folder = folder.display();
+        format!("Clips cannot be saved in {folder}. Choose another folder. ({e})")
+    })
+}
+
 /// Whether clips can be saved in `folder`: makes it if need be, and writes a small file.
 fn try_folder(folder: &Path) -> io::Result<()> {
     std::fs::create_dir_all(folder)?;
@@ -286,6 +319,7 @@ fn discard_program(places: &Places) -> io::Result<()> {
     } else {
         when_free(|| fine_if_missing(std::fs::remove_file(program)))?;
     }
+    fine_if_missing(std::fs::remove_file(places.licences()))?;
     // Only goes if it is empty: nothing else in it is ours.
     let _ = std::fs::remove_dir(places.folder());
     Ok(())
@@ -316,7 +350,7 @@ fn list_in_settings(places: &Places) -> Result<(), String> {
     for (name, text) in [
         ("DisplayName", "DeskReplay".to_string()),
         ("DisplayVersion", env!("CARGO_PKG_VERSION").to_string()),
-        ("Publisher", "DeskReplay".to_string()),
+        ("Publisher", env!("CARGO_PKG_AUTHORS").to_string()),
         ("DisplayIcon", program.to_string()),
         ("InstallLocation", places.folder().display().to_string()),
         ("UninstallString", format!("\"{program}\" --uninstall")),
@@ -410,6 +444,16 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_cannot_be_used_is_refused_in_words() {
+        let folder = Folder::new("refused");
+        let file = folder.0.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let why = check_folder(&file.join("Clips")).unwrap_err();
+        assert!(why.contains("Choose another folder."), "{why}");
+        assert!(check_folder(&folder.0.join("Clips")).is_ok());
+    }
+
+    #[test]
     fn only_a_new_folder_for_clips_is_tried() {
         let (unplugged, other) = (Path::new(r"Q:\Clips"), Path::new(r"C:\Other"));
         let in_use = Some(unplugged);
@@ -463,6 +507,22 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(&places.program).unwrap(), "old");
         assert_eq!(std::fs::read_dir(places.folder()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_licences_name_every_author_who_asks_for_it_and_go_with_the_program() {
+        let text = LICENCES.join("\n");
+        for owner in ["Rover1218", "Xiph.Org Foundation", "The Rust Project"] {
+            assert!(text.contains(owner), "{owner}");
+        }
+        let folder = Folder::new("licences");
+        let places = places(&folder);
+        std::fs::create_dir_all(places.folder()).unwrap();
+        std::fs::write(&places.program, "program").unwrap();
+        std::fs::write(places.licences(), text).unwrap();
+
+        discard_program(&places).unwrap();
+        assert!(!places.folder().exists());
     }
 
     #[test]

@@ -1,14 +1,21 @@
 [package]
 name = "deskreplay"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+description = "Instant replay for the Windows desktop and games: one hotkey saves the last minutes of your screen and sound"
+authors = ["Rover1218"]
 license = "MIT"
+repository = "https://github.com/Rover1218/DeskReplay"
+keywords = ["screen-recorder", "instant-replay", "clips", "windows"]
 publish = false
 
 [dependencies]
+nnnoiseless = { version = "0.5.2", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 windows = { version = "0.101.0", features = [
+    "ApplicationModel",
+    "ApplicationModel_Activation",
     "Foundation",
     "Foundation_Metadata",
     "Graphics",
@@ -16,6 +23,8 @@ windows = { version = "0.101.0", features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Security_Authorization_AppCapabilityAccess",
+    "Storage",
+    "Storage_Search",
     "Win32_Devices_Display",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
@@ -34,6 +43,7 @@ windows = { version = "0.101.0", features = [
     "Win32_Media_Multimedia",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -43,6 +53,7 @@ windows = { version = "0.101.0", features = [
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",
+    "Win32_System_Recovery",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Time",

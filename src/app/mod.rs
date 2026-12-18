@@ -4,6 +4,7 @@
 //! All state lives in `APP` on the UI thread. It is only ever borrowed with `try_borrow_mut`
 //! and never across a menu, dialog or message box, because those run messages of their own.
 
+mod badge;
 mod choices;
 mod cliplist;
 mod combo;
@@ -17,6 +18,7 @@ mod setup;
 mod shortcut;
 mod snapshot;
 mod startup;
+mod store;
 mod system;
 mod theme;
 mod tray;
@@ -93,6 +95,8 @@ impl Names {
 
 /// A second copy of the app asks the first one to show its window.
 const WM_SHOW: u32 = WM_APP + 4;
+/// The person let the app record without Windows' yellow border.
+const WM_BORDER: u32 = WM_APP + 6;
 const TICK: usize = 1;
 const TICK_MS: u32 = 1000;
 const SNAPSHOT_TIMER: usize = 2;
@@ -129,6 +133,7 @@ const LATER_SLEEP: u8 = 1;
 const LATER_WAKE: u8 = 2;
 const LATER_SCREENS: u8 = 4;
 const LATER_TASKBAR: u8 = 8;
+const LATER_BORDER: u8 = 16;
 
 struct App {
     host: HWND,
@@ -186,7 +191,13 @@ pub fn run() -> i32 {
     std::panic::set_hook(Box::new(|info| system::log(&format!("crash: {info}"))));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let program = std::env::current_exe().unwrap_or_default();
-    match Job::of(&program, &args) {
+    // Windows installs and removes the Store's copy itself.
+    let job = if store::is_store_copy() {
+        Job::App
+    } else {
+        Job::of(&program, &args)
+    };
+    match job {
         Job::App => run_app(&args),
         job => setup::run(job, &args),
     }
@@ -212,7 +223,6 @@ fn use_window_com() {
 
 /// What every window of the app needs first.
 fn start_window_parts() {
-    use_window_com();
     let controls = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
         dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
@@ -221,24 +231,33 @@ fn start_window_parts() {
 }
 
 fn run_app(args: &[String]) -> i32 {
+    // First of all: asking Windows about the Store's copy would ready COM in another way.
+    use_window_com();
     if let Err(e) = keep_full_speed() {
         system::log(&format!(
             "Windows may slow recording down in the background: {}",
             e.message()
         ));
     }
-    let background = args.iter().any(|a| a == "--background");
+    let background = args.iter().any(|a| a == "--background") || store::started_at_sign_in();
     let snapshot_dir = folder_after("--snapshot", args);
 
     // One copy at a time; a second start shows the first one's window.
     let names = Names::of_this_copy();
     if !only_copy(names.running) {
-        if let Ok(host) = unsafe { FindWindowW(names.host, PCWSTR::null()) } {
-            let _ = unsafe { PostMessageW(Some(host), WM_SHOW, WPARAM(0), LPARAM(0)) };
+        if !background {
+            show_other_copy(&names);
         }
         return 0;
     }
     start_window_parts();
+    if store::is_store_copy() && !settings_path().exists() {
+        // The Store cannot ask anything while it installs, so the first start does. Nothing
+        // is recorded before the person has answered.
+        if background || !setup::welcome(&names, args) {
+            return 0;
+        }
+    }
     let _media = match MediaFoundation::start() {
         Ok(mf) => Some(mf),
         Err(e) => {
@@ -262,6 +281,9 @@ fn run_app(args: &[String]) -> i32 {
     } else if !background {
         open_window(0);
     }
+    if !background {
+        store::ask_to_hide_border(host);
+    }
     if let Some(dir) = snapshot_dir {
         snapshot::begin(dir);
         unsafe { SetTimer(Some(host), SNAPSHOT_TIMER, snapshot::STEP_MS, None) };
@@ -269,6 +291,16 @@ fn run_app(args: &[String]) -> i32 {
     message_loop();
     APP.with(|cell| drop(cell.borrow_mut().take()));
     0
+}
+
+/// Shows the window of the copy that runs already, or its welcome if that is still open.
+fn show_other_copy(names: &Names) {
+    match unsafe { FindWindowW(names.host, PCWSTR::null()) } {
+        Ok(host) => {
+            let _ = unsafe { PostMessageW(Some(host), WM_SHOW, WPARAM(0), LPARAM(0)) };
+        }
+        Err(_) => setup::show_open(names.setup),
+    }
 }
 
 fn create_host(class_name: PCWSTR) -> Option<HWND> {
@@ -345,7 +377,8 @@ fn start_app(host: HWND) {
     }
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     unsafe { SetTimer(Some(host), TICK, TICK_MS, None) };
-    system::log("started");
+    store::come_back_after_updates();
+    system::log(concat!("started, version ", env!("CARGO_PKG_VERSION")));
 }
 
 fn message_loop() {
@@ -481,13 +514,12 @@ impl App {
     fn handle(&mut self, notices: Vec<Notice>) {
         for notice in notices {
             match notice {
-                Notice::Saved(clip) => self.saved(&clip),
-                Notice::SaveFailed(why) => self.tray.balloon("Clip not saved", &why, true),
+                Notice::Saved(clip) => self.saved(clip),
+                Notice::SaveFailed(why) => self.alert("Clip not saved", &why),
                 Notice::Problem(why) => {
-                    // Always told, whatever the notification setting: recording must never
-                    // stop without the user knowing.
+                    // Recording must never stop without the user knowing.
                     if self.last_problem.as_ref() != Some(&why) {
-                        self.tray.balloon("DeskReplay is not recording", &why, true);
+                        self.alert("DeskReplay is not recording", &why);
                     }
                     self.last_problem = Some(why);
                 }
@@ -495,9 +527,32 @@ impl App {
         }
     }
 
-    fn saved(&mut self, clip: &engine::SavedClip) {
-        let s = &self.engine.settings;
-        if s.save_sound {
+    /// Shows the badge at the top right, unless it is switched off.
+    fn badge(&self, message: badge::Message) {
+        if self.engine.settings.badge {
+            self.show_badge(message);
+        }
+    }
+
+    fn show_badge(&self, message: badge::Message) {
+        if self.window.is_none() {
+            // An open window hears of new colours itself.
+            theme::reload();
+        }
+        badge::show(self.host, message);
+    }
+
+    /// Tells that something is wrong, whatever the settings. Windows holds notifications back
+    /// while a game is full screen, so then the badge says it as well.
+    fn alert(&self, title: &str, text: &str) {
+        self.tray.balloon(title, text, true);
+        if detect::is_full_screen(unsafe { GetForegroundWindow() }) {
+            self.show_badge(badge::Message::new(badge::Face::Problem, title, text));
+        }
+    }
+
+    fn saved(&mut self, clip: engine::SavedClip) {
+        if self.engine.settings.save_sound {
             let _ = unsafe { MessageBeep(MB_OK) };
         }
         let name = clip
@@ -505,17 +560,12 @@ impl App {
             .file_stem()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut text = format!(
-            "{name}\n{}, {}",
-            length_text(clip.seconds),
-            size_text(clip.bytes)
-        );
-        if let Some(warning) = &clip.warning {
-            text.push_str(&format!("\n{warning}"));
-        }
-        if s.notify || clip.warning.is_some() {
-            self.tray
-                .balloon("Clip saved", &text, clip.warning.is_some());
+        match &clip.warning {
+            Some(warning) => self.alert("Clip saved, but check it", &format!("{name}\n{warning}")),
+            None => self.badge(badge::Message {
+                note: format!("{} · {}", length_text(clip.seconds), size_text(clip.bytes)),
+                ..badge::Message::new(badge::Face::Clip(clip.picture), "Clip saved", &name)
+            }),
         }
         let folder = self.engine.clips_folder();
         if let Some(window) = &mut self.window {
@@ -616,25 +666,41 @@ impl App {
     fn toggle_mic(&mut self) {
         let muted = !self.engine.mic_muted.load(Ordering::Relaxed);
         self.engine.mic_muted.store(muted, Ordering::Relaxed);
-        if self.engine.settings.notify && self.engine.settings.mic {
-            let text = if muted {
-                "The microphone is muted in the recording."
+        if self.engine.settings.mic {
+            let (symbol, title, text) = if muted {
+                (
+                    badge::MIC_OFF,
+                    "Microphone muted",
+                    "Clips do not get your voice now.",
+                )
             } else {
-                "The microphone is recorded again."
+                (badge::MIC, "Microphone on", "Clips get your voice again.")
             };
-            self.tray.balloon("Microphone", text, false);
+            self.badge(badge::Message::new(
+                badge::Face::Symbol(symbol),
+                title,
+                text,
+            ));
         }
     }
 
     fn toggle_pause(&mut self, tell: bool) {
         self.engine.toggle_pause();
-        if tell && self.engine.settings.notify {
-            let text = if self.engine.is_paused() {
-                "Recording is paused."
+        if tell {
+            let (symbol, title, text) = if self.engine.is_paused() {
+                (
+                    badge::PAUSE,
+                    "Recording paused",
+                    "Nothing is recorded for now.",
+                )
             } else {
-                "Recording again."
+                (badge::RECORD, "Recording again", "Clips start from now.")
             };
-            self.tray.balloon("DeskReplay", text, false);
+            self.badge(badge::Message::new(
+                badge::Face::Symbol(symbol),
+                title,
+                text,
+            ));
         }
     }
 
@@ -649,7 +715,7 @@ impl App {
         self.note_foreground(true);
         let front = self.last_app.1.as_ref().map(|app| self.engine.front(app));
         if let Err(why) = self.engine.save(seconds, front) {
-            self.tray.balloon("Clip not saved", &why, true);
+            self.alert("Clip not saved", &why);
         }
     }
 
@@ -694,6 +760,10 @@ impl App {
         if events & LATER_SCREENS != 0 {
             system::log("the screens changed");
             self.engine.screens_changed(SETTLE_AFTER_DISPLAY_CHANGE);
+        }
+        if events & LATER_BORDER != 0 {
+            system::log("the border may be hidden");
+            self.engine.start();
         }
         if events & LATER_TASKBAR != 0 {
             let tip = self.tip.clone();
@@ -772,6 +842,7 @@ unsafe extern "system" fn host_proc(
             return LRESULT(1);
         }
         WM_DISPLAYCHANGE => react_or_later(LATER_SCREENS),
+        WM_BORDER => react_or_later(LATER_BORDER),
         WM_QUERYENDSESSION => return LRESULT(1),
         // Asked to close from outside, for example by an uninstaller: quit properly.
         WM_CLOSE => quit(),
@@ -779,6 +850,8 @@ unsafe extern "system" fn host_proc(
             if with_app(App::quit).is_none() {
                 system::mark_quit();
             }
+            // When the Store updates the app, Windows waits until it has ended.
+            unsafe { PostQuitMessage(0) };
         }
         m if m != 0 && m == TASKBAR_CREATED.get() => react_or_later(LATER_TASKBAR),
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
@@ -962,6 +1035,7 @@ fn snapshot_step(host: HWND) {
         }
         None => {
             let _ = unsafe { KillTimer(Some(host), SNAPSHOT_TIMER) };
+            snapshot::save_badges();
             quit();
         }
     }
@@ -1075,10 +1149,14 @@ fn close_window(ask: bool) {
     }
     if ask {
         with_app(|app| {
-            if !app.told_about_tray && app.engine.settings.notify {
+            if !app.told_about_tray {
                 app.told_about_tray = true;
-                let text = "DeskReplay keeps recording. Its icon is next to the clock.";
-                app.tray.balloon("Still running", text, false);
+                let text = "DeskReplay's icon is next to the clock.";
+                app.badge(badge::Message::new(
+                    badge::Face::Symbol(badge::RECORD),
+                    "Still recording",
+                    text,
+                ));
             }
         });
     }

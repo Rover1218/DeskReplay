@@ -1,0 +1,6 @@
+# The same bytes everywhere: the licences go into the program file.
+* text=auto
+LICENSE text eol=lf
+*.txt text eol=lf
+*.png binary
+*.webp binary

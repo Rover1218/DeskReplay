@@ -15,7 +15,7 @@ pub struct Choices<T: 'static> {
 pub const RESOLUTION: Choices<u32> = Choices {
     values: &HEIGHT_CHOICES,
     name: |height| match height {
-        0 => "Same as the screen".into(),
+        0 => "Full (same as screen)".into(),
         _ => format!("{height}p"),
     },
 };

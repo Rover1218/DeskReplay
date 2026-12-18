@@ -1,4 +1,5 @@
-//! The setup window: installs, updates or removes the app, in the app's own look. The work
+//! The setup window: installs, updates or removes the app, in the app's own look. In the
+//! Store's copy it is the welcome, which asks the same before the first recording. The work
 //! is done by `install` on a thread of its own, so the window never freezes.
 
 use std::cell::RefCell;
@@ -29,7 +30,7 @@ use super::look::{self, Fonts, Kind, scale};
 use super::scene::Rect;
 use super::tray::{self, Light};
 use super::ui::{self, Builder};
-use super::{Names, combo, snapshot, start_window_parts, startup, system, theme};
+use super::{Names, combo, snapshot, start_window_parts, startup, system, theme, use_window_com};
 
 /// The work is done; its result waits in the sheet.
 const WM_DONE: u32 = WM_APP + 1;
@@ -58,6 +59,8 @@ const ROW_H: i32 = 56;
 const LEAST_ROW_H: i32 = 42;
 const BUTTON_H: i32 = 32;
 const BUTTON_W: i32 = 112;
+/// The main button, whose words can be longer.
+const MAIN_W: i32 = 144;
 const CONTROL_W: i32 = 184;
 const SWITCH_W: i32 = 96;
 /// From the card to the line under it, from the card to the buttons, and under those.
@@ -76,31 +79,48 @@ pub fn run(job: Job, args: &[String]) -> i32 {
     let silent = has("--silent");
     if !super::only_copy(names.setup_running) {
         // Two at once would work on the same files.
-        show_open_setup(names.setup);
+        show_open(names.setup);
         return i32::from(silent);
     }
+    use_window_com();
     start_window_parts();
     if silent {
         return without_window(job);
     }
+    match show(job, &names, args) {
+        Some(_) => 0,
+        None => 1,
+    }
+}
+
+/// The Store copy's first start: asks, and keeps the answers. False if the person does not
+/// want to start yet.
+pub fn welcome(names: &Names, args: &[String]) -> bool {
+    show(Job::Welcome, names, args) == Some(true)
+}
+
+/// Shows the window until it is closed; returns whether its work was done.
+fn show(job: Job, names: &Names, args: &[String]) -> Option<bool> {
     let pictures = super::folder_after("--snapshot", args);
-    let off_screen = pictures.is_some() || has("--off-screen");
+    let off_screen = pictures.is_some() || args.iter().any(|a| a == "--off-screen");
     let Some(hwnd) = open(job, names.setup, off_screen) else {
         let text = "Windows refused to open DeskReplay's setup. Try again after a restart.";
         ui::tell(HWND(std::ptr::null_mut()), "DeskReplay", text);
-        return 1;
+        return None;
     };
     if let Some(folder) = pictures {
         with(|sheet| sheet.pictures = Some(folder));
         unsafe { SetTimer(Some(hwnd), PICTURE_TIMER, PICTURE_AFTER_MS, None) };
     }
     message_loop(hwnd);
+    let done = with(|sheet| sheet.done);
     // The fonts go after the controls that used them.
     SHEET.with(|cell| drop(cell.borrow_mut().take()));
-    0
+    done
 }
 
-fn show_open_setup(class: PCWSTR) {
+/// Brings the window of another copy of setup, or of the welcome, to the front.
+pub fn show_open(class: PCWSTR) {
     if let Ok(open) = unsafe { FindWindowW(class, PCWSTR::null()) } {
         unsafe {
             let _ = ShowWindow(open, SW_RESTORE);
@@ -144,13 +164,22 @@ enum Stage {
 struct Says {
     title: &'static str,
     words: String,
-    /// The main button.
+    /// The main button, and the one beside it.
     action: &'static str,
+    cancel: &'static str,
     working: &'static str,
 }
 
 impl Says {
     fn new(job: Job, updating: bool, clips: &Path, minutes: u32) -> Self {
+        let recording = || {
+            format!(
+                "While it runs, it records your screen and sound on this PC, so one hotkey can \
+                 save the last {}. Older parts are deleted, and nothing is sent anywhere. You \
+                 can change all of this later.",
+                minutes_text(minutes)
+            )
+        };
         match (job, updating) {
             (Job::Remove, _) => Self {
                 title: "Remove DeskReplay?",
@@ -160,7 +189,15 @@ impl Says {
                     clips.display()
                 ),
                 action: "Remove",
+                cancel: "Cancel",
                 working: "Removing…",
+            },
+            (Job::Welcome, _) => Self {
+                title: "Welcome to DeskReplay",
+                words: recording(),
+                action: "Start recording",
+                cancel: "Not now",
+                working: "Starting…",
             },
             (_, true) => Self {
                 title: "Update DeskReplay",
@@ -168,17 +205,14 @@ impl Says {
                         DeskReplay is saving a clip, it finishes that first."
                     .into(),
                 action: "Update",
+                cancel: "Cancel",
                 working: "Updating…",
             },
             (_, false) => Self {
                 title: "Install DeskReplay",
-                words: format!(
-                    "While it runs, it records your screen and sound on this PC, so one hotkey \
-                     can save the last {}. Older parts are deleted, and nothing is sent \
-                     anywhere. You can change all of this later.",
-                    minutes_text(minutes)
-                ),
+                words: recording(),
                 action: "Install",
+                cancel: "Cancel",
                 working: "Installing…",
             },
         }
@@ -189,6 +223,7 @@ impl Says {
             title: "DeskReplay is removed",
             words: format!("Your saved clips are still in {}.", clips.display()),
             action: "Close",
+            cancel: "",
             working: "",
         }
     }
@@ -245,9 +280,11 @@ struct Sheet {
     cancel: HWND,
     /// The settings found, and the folder picked; the other choices are in the controls.
     settings: Settings,
-    /// Where the app goes, in words.
-    place: String,
+    /// The line under the card.
+    foot: String,
     result: Option<Receiver<Result<(), String>>>,
+    /// The work was done, and well.
+    done: bool,
     /// Being tested: nothing may show on the screen, not even the app that was installed.
     off_screen: bool,
     pictures: Option<PathBuf>,
@@ -441,7 +478,7 @@ impl Card<'_> {
 
 fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet {
     let places = Places::of_this_person();
-    let updating = places.installed();
+    let updating = job != Job::Welcome && places.installed();
     let settings = Settings::load(&super::settings_path());
     let fonts = Fonts::new(dpi);
     let b = Builder {
@@ -454,9 +491,10 @@ fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet
         row_h,
         lines: Vec::new(),
     };
-    let asked = (job == Job::Install).then(|| {
+    let asked = (job != Job::Remove).then(|| {
         let screen = screen_size(screens, &settings);
-        card.ask(&settings, screen, switch_begins_on(&places))
+        let starts = job == Job::Welcome || switch_begins_on(&places);
+        card.ask(&settings, screen, starts)
     });
     let lines = card.lines;
     let says = Says::new(
@@ -467,13 +505,21 @@ fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet
     );
     let y = button_y(lines.len() as i32, row_h);
     let right = WIDTH - MARGIN - BUTTON_W;
-    let button = |kind, text, x, id| {
-        let hwnd = b.owner(kind, text, (x, y, BUTTON_W, BUTTON_H), id, None);
+    let button = |kind, text, (x, width), id| {
+        let hwnd = b.owner(kind, text, (x, y, width, BUTTON_H), id, None);
         look::set_on_page(hwnd);
         hwnd
     };
-    let main = button(Kind::Primary, says.action, right - BUTTON_W - 8, IDOK.0);
-    let cancel = button(Kind::Standard, "Cancel", right, IDCANCEL.0);
+    let place = (right - MAIN_W - 8, MAIN_W);
+    let main = button(Kind::Primary, says.action, place, IDOK.0);
+    let cancel = button(Kind::Standard, says.cancel, (right, BUTTON_W), IDCANCEL.0);
+    let foot = match job {
+        Job::Welcome => format!(
+            "{} saves a clip. If Windows asks about a border, Yes hides its yellow frame.",
+            settings.save_hotkey.text()
+        ),
+        _ => format!("The app goes in {}", places.folder().display()),
+    };
     let mut sheet = Sheet {
         hwnd,
         job,
@@ -488,8 +534,9 @@ fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet
         main,
         cancel,
         settings,
-        place: format!("The app goes in {}", places.folder().display()),
+        foot,
         result: None,
+        done: false,
         off_screen: false,
         pictures: None,
     };
@@ -648,7 +695,7 @@ impl Sheet {
         if rows > 0 {
             let y = CARD_Y + rows * self.row_h + PLACE_GAP;
             let place = (MARGIN, y, INNER, 20);
-            draw(f.small, t.text_soft, place, &self.place, look::PATH);
+            draw(f.small, t.text_soft, place, &self.foot, look::PATH);
         }
         if self.stage == Stage::Working {
             let line = (MARGIN, button_y(rows, self.row_h), INNER / 2, BUTTON_H);
@@ -708,12 +755,12 @@ fn start_work() {
         let answers = sheet.answers();
         let (job, window) = (sheet.job, sheet.hwnd.0 as isize);
         std::thread::spawn(move || {
-            super::use_window_com();
+            use_window_com();
             let places = Places::of_this_person();
-            let done = if job == Job::Remove {
-                install::remove(&places)
-            } else {
-                install::install(&places, start_with_windows, answers.as_ref())
+            let done = match (job, &answers) {
+                (Job::Remove, _) => install::remove(&places),
+                (Job::Welcome, Some(answers)) => install::begin(start_with_windows, answers),
+                _ => install::install(&places, start_with_windows, answers.as_ref()),
             };
             let _ = sender.send(done);
             let window = Some(HWND(window as *mut _));
@@ -736,12 +783,17 @@ fn work_done(hwnd: HWND) {
             show_removed();
             return;
         }
+        // The app goes on in this same program once the window has closed.
+        (Ok(()), Job::Welcome) => Ok(()),
         (Ok(()), _) => install::launch(&Places::of_this_person().program, quiet)
             .map_err(|e| format!("DeskReplay is installed, but it did not start: {e}")),
         (failed, _) => failed,
     };
     match done {
-        Ok(()) => close(hwnd),
+        Ok(()) => {
+            with(|s| s.done = true);
+            close(hwnd);
+        }
         Err(why) => {
             set_stage(Stage::Asking);
             ui::tell(hwnd, "DeskReplay", &why);
@@ -895,9 +947,20 @@ mod tests {
 
     #[test]
     fn setup_names_the_length_that_is_kept() {
-        let words = |m| Says::new(Job::Install, false, Path::new(""), m).words;
-        assert!(words(2).contains("the last 2 minutes."));
-        assert!(words(1).contains("the last minute."));
+        for job in [Job::Install, Job::Welcome] {
+            let words = |m| Says::new(job, false, Path::new(""), m).words;
+            assert!(words(2).contains("the last 2 minutes."));
+            assert!(words(1).contains("the last minute."));
+        }
+    }
+
+    #[test]
+    fn the_welcome_says_what_is_recorded_before_it_starts() {
+        let says = Says::new(Job::Welcome, false, Path::new(""), 2);
+        assert!(says.words.contains("records your screen and sound"));
+        assert!(says.words.contains("nothing is sent anywhere"));
+        assert_eq!(says.action, "Start recording");
+        assert_eq!(says.cancel, "Not now");
     }
 
     #[test]

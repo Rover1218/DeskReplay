@@ -24,7 +24,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, MONITORINFOF_PRIMARY,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    MONITORINFOF_PRIMARY,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result};
 
@@ -366,6 +367,19 @@ pub fn covers_screen(window: HWND) -> bool {
         let m = info.rcMonitor;
         rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
     }
+}
+
+/// Whether the window is a program in full screen, such as a game or a film.
+pub fn is_full_screen(window: HWND) -> bool {
+    covers_screen(window) && !is_desktop(window)
+}
+
+/// Whether the window is the desktop itself, which also covers its screen.
+fn is_desktop(window: HWND) -> bool {
+    let mut class = [0u16; 16];
+    let length = unsafe { GetClassNameW(window, &mut class) };
+    let class = String::from_utf16_lossy(&class[..length.max(0) as usize]);
+    matches!(class.as_str(), "Progman" | "WorkerW")
 }
 
 /// How busy a graphics chip is for one program, in percent.

@@ -16,6 +16,7 @@ use super::now;
 use crate::audio_clock::{AudioClock, CHANNELS, RATE};
 use crate::mixer::{Mixer, Volumes};
 use crate::packet::TICKS_PER_SECOND;
+use crate::voice::Cleaner;
 
 /// How long to wait for late sound before writing silence instead (100 ns units).
 const PATIENCE: i64 = 2_000_000;
@@ -30,6 +31,8 @@ pub struct SoundOptions {
     pub mic: bool,
     /// `None` is the Windows default microphone.
     pub mic_device: Option<String>,
+    /// Takes the background noise out of the microphone.
+    pub mic_clean: bool,
     pub volumes: Volumes,
     /// The microphone stays open but is recorded as silence.
     pub mic_muted: Arc<AtomicBool>,
@@ -271,6 +274,7 @@ pub fn run(
         inputs.push(Input::new(Role::Mic, options.mic_device.clone(), origin));
     }
     let mut mixer = Mixer::new(options.system, options.mic);
+    let mut cleaner = (options.mic && options.mic_clean).then(Cleaner::new);
     let (mut sound, mut mixed) = (Vec::new(), Vec::new());
     while !stop.load(Ordering::Relaxed) {
         wait(&inputs);
@@ -281,7 +285,10 @@ pub fn run(
             input.clock.fill_to(time - PATIENCE, &mut sound);
             match input.role {
                 Role::System => mixer.push_system(&sound),
-                Role::Mic => mixer.push_mic(&sound),
+                Role::Mic => match &mut cleaner {
+                    Some(cleaner) => mixer.push_mic(&cleaner.clean(&sound)),
+                    None => mixer.push_mic(&sound),
+                },
             }
             sound.clear();
         }

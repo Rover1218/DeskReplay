@@ -80,6 +80,7 @@ const QUALITY_ROW: At = (PAGE_VIDEO, 0, 5);
 const SYSTEM_VOLUME_ROW: At = (PAGE_SOUND, 0, 1);
 const MIC_DEVICE_ROW: At = (PAGE_SOUND, 1, 1);
 const MIC_VOLUME_ROW: At = (PAGE_SOUND, 1, 2);
+const MIC_CLEAN_ROW: At = (PAGE_SOUND, 1, 3);
 /// Saving, pausing and muting, in this order.
 const KEY_ROWS: [At; 3] = [(PAGE_KEYS, 0, 0), (PAGE_KEYS, 0, 1), (PAGE_KEYS, 0, 2)];
 const PAUSE_KEY_NOTE: &str = "Stops recording until pressed again.";
@@ -121,6 +122,7 @@ struct Sound {
     mic: HWND,
     mic_device: HWND,
     mic_volume: HWND,
+    mic_clean: HWND,
 }
 
 struct Keys {
@@ -133,7 +135,7 @@ struct Saving {
     keep: HWND,
     name_app: HWND,
     folder_game: HWND,
-    notify: HWND,
+    badge: HWND,
     sound: HWND,
     autostart: HWND,
 }
@@ -436,6 +438,10 @@ fn create_sound(b: &Builder, speakers: Option<&str>) -> (Sound, Page, Vec<HWND>)
             ),
             ("Microphone", "Windows' default, or one you choose."),
             ("Volume", ""),
+            (
+                "Reduce background noise",
+                "Quiets fans, hum and typing. Your voice stays.",
+            ),
         ],
     );
     let (x, middle) = stack.control(0, TOGGLE_W);
@@ -444,6 +450,8 @@ fn create_sound(b: &Builder, speakers: Option<&str>) -> (Sound, Page, Vec<HWND>)
     let mic_device = b.combo((x, middle, COMBO_W), ID_SETTING);
     let (x, middle) = stack.control(2, SLIDER_W);
     let mic_volume = b.slider((x, middle, SLIDER_W), ID_SLIDER_MIC, MAX_MIC_VOLUME);
+    let (x, middle) = stack.control(3, TOGGLE_W);
+    let mic_clean = b.toggle((x, middle, TOGGLE_W), ID_SETTING);
     let footer = stack.footer(
         "PC sound and the microphone are mixed into one sound track.",
         40,
@@ -454,8 +462,16 @@ fn create_sound(b: &Builder, speakers: Option<&str>) -> (Sound, Page, Vec<HWND>)
         mic,
         mic_device,
         mic_volume,
+        mic_clean,
     };
-    let controls = vec![system, system_volume, mic, mic_device, mic_volume];
+    let controls = vec![
+        system,
+        system_volume,
+        mic,
+        mic_device,
+        mic_volume,
+        mic_clean,
+    ];
     (sound, stack.page("Sound", Some(footer)), controls)
 }
 
@@ -525,21 +541,24 @@ fn create_saving(b: &Builder) -> (Saving, Page, Vec<HWND>) {
     let name_app = toggle(&mut stack, 2);
     let folder_game = toggle(&mut stack, 3);
     stack.card(
-        Some("Notifications and startup"),
+        Some("Badge, sound and startup"),
         &[
-            ("Show a notification", "When a clip is saved."),
+            (
+                "Show a badge",
+                "At the top right, with a picture of the saved clip.",
+            ),
             ("Play a sound", "A short sound when a clip is saved."),
             ("Start with Windows", "In the background, when you sign in."),
         ],
     );
-    let notify = toggle(&mut stack, 0);
+    let badge = toggle(&mut stack, 0);
     let sound = toggle(&mut stack, 1);
     let autostart = toggle(&mut stack, 2);
     let saving = Saving {
         keep,
         name_app,
         folder_game,
-        notify,
+        badge,
         sound,
         autostart,
     };
@@ -549,7 +568,7 @@ fn create_saving(b: &Builder) -> (Saving, Page, Vec<HWND>) {
         open,
         name_app,
         folder_game,
-        notify,
+        badge,
         sound,
         autostart,
     ];
@@ -746,6 +765,7 @@ impl MainWindow {
             .map_or(0, |i| i + 1);
         combo::fill(v.mic_device, &mics, mic);
         ui::set_slider(v.mic_volume, s.mic_volume);
+        look::set_on(v.mic_clean, s.mic_clean);
 
         shortcut::set(self.keys.save, s.save_hotkey);
         shortcut::set(self.keys.pause, s.pause_hotkey);
@@ -755,7 +775,7 @@ impl MainWindow {
         combo::fill(v.keep, &keeps, choices(&KEEP_CHOICES, s.keep_minutes));
         look::set_on(v.name_app, s.name_after_app);
         look::set_on(v.folder_game, s.folder_per_game);
-        look::set_on(v.notify, s.notify);
+        look::set_on(v.badge, s.badge);
         look::set_on(v.sound, s.save_sound);
         look::set_on(v.autostart, s.start_with_windows);
         self.folder = s.clips_folder.clone();
@@ -843,6 +863,7 @@ impl MainWindow {
                 self.mics.get(mic - 1).map(|d| d.id.clone())
             },
             mic_volume: ui::slider(sound.mic_volume),
+            mic_clean: look::is_on(sound.mic_clean),
             clips_folder: self.folder.clone(),
             name_after_app: look::is_on(saving.name_app),
             folder_per_game: look::is_on(saving.folder_game),
@@ -850,7 +871,7 @@ impl MainWindow {
             pause_hotkey: shortcut::get(self.keys.pause),
             mic_hotkey: shortcut::get(self.keys.mic),
             start_with_windows: look::is_on(saving.autostart),
-            notify: look::is_on(saving.notify),
+            badge: look::is_on(saving.badge),
             save_sound: look::is_on(saving.sound),
         }
         .corrected()
@@ -881,9 +902,16 @@ impl MainWindow {
         scene::set_row(SYSTEM_VOLUME_ROW, Some(&volume), Some(s.system_sound));
         let volume = format!("{}%", s.mic_volume);
         scene::set_row(MIC_VOLUME_ROW, Some(&volume), Some(s.mic));
-        scene::set_row(MIC_DEVICE_ROW, None, Some(s.mic));
+        for row in [MIC_DEVICE_ROW, MIC_CLEAN_ROW] {
+            scene::set_row(row, None, Some(s.mic));
+        }
         ui::enable(self.sound.system_volume, s.system_sound);
-        for control in [self.sound.mic_device, self.sound.mic_volume] {
+        let mic = [
+            self.sound.mic_device,
+            self.sound.mic_volume,
+            self.sound.mic_clean,
+        ];
+        for control in mic {
             ui::enable(control, s.mic);
         }
         let folder = s

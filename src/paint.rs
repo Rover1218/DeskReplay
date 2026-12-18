@@ -4,6 +4,8 @@
 //!
 //! Nothing here uses Windows, so it can be tested on its own.
 
+use crate::picture::Picture;
+
 /// A colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -14,7 +16,7 @@ impl Rgb {
         Self((value >> 16) as u8, (value >> 8) as u8, value as u8)
     }
 
-    fn packed(self) -> u32 {
+    pub fn packed(self) -> u32 {
         (u32::from(self.0) << 16) | (u32::from(self.1) << 8) | u32::from(self.2)
     }
 
@@ -120,6 +122,16 @@ impl<'a> Canvas<'a> {
 
     /// Lays `colour` over every pixel near `area`, by how much `cover` says it covers.
     fn shade(&mut self, area: Area, colour: Rgb, cover: impl Fn(f32, f32) -> f32) {
+        self.shade_with(area, |_, _| colour, cover);
+    }
+
+    /// The same with a colour for each pixel of the window.
+    fn shade_with(
+        &mut self,
+        area: Area,
+        colour: impl Fn(i32, i32) -> Rgb,
+        cover: impl Fn(f32, f32) -> f32,
+    ) {
         let left = (area.x.floor() as i32 - 1 - self.origin.0).max(0);
         let top = (area.y.floor() as i32 - 1 - self.origin.1).max(0);
         let right = ((area.x + area.w).ceil() as i32 + 1 - self.origin.0).min(self.width);
@@ -131,6 +143,7 @@ impl<'a> Canvas<'a> {
                 if amount <= 0.0 {
                     continue;
                 }
+                let colour = colour(x + self.origin.0, y + self.origin.1);
                 let pixel = &mut self.pixels[(y * self.width + x) as usize];
                 *pixel = if amount >= 1.0 {
                     colour.packed()
@@ -159,6 +172,18 @@ impl<'a> Canvas<'a> {
     pub fn framed(&mut self, area: Area, radius: f32, fill: Rgb, border: Rgb) {
         self.rounded(area, radius, border);
         self.rounded(area.inset(1.0), (radius - 1.0).max(0.0), fill);
+    }
+
+    /// A picture filling a rounded rectangle; what does not fit its shape is cut off.
+    pub fn picture(&mut self, area: Area, radius: f32, picture: &Picture) {
+        let size = (area.w.round() as usize, area.h.round() as usize);
+        let (left, top) = (area.x.round() as i32, area.y.round() as i32);
+        let at = |x: i32, y: i32| ((x - left).max(0) as usize, (y - top).max(0) as usize);
+        self.shade_with(
+            area,
+            |x, y| picture.fitted(at(x, y), size),
+            |x, y| rounded_cover(area, radius, x, y),
+        );
     }
 
     pub fn circle(&mut self, cx: f32, cy: f32, radius: f32, colour: Rgb) {

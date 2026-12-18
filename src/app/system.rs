@@ -18,17 +18,24 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
+use super::store;
+
 const LOG_LIMIT: u64 = 1024 * 1024;
 
 /// `DESKREPLAY_HOME`: a test copy keeps everything in this folder instead of the usual
-/// places, so it never touches the real settings.
+/// places, so it never touches the real settings. A name alone is a folder in the usual one.
 pub fn test_home() -> Option<PathBuf> {
-    std::env::var_os("DESKREPLAY_HOME").map(PathBuf::from)
+    std::env::var_os("DESKREPLAY_HOME").map(|home| usual_dir().join(home))
 }
 
-/// `%LOCALAPPDATA%\DeskReplay`: settings, log and the recording buffer.
+/// Settings, log and the recording buffer.
 pub fn app_dir() -> PathBuf {
-    test_home().unwrap_or_else(|| local_data().join("DeskReplay"))
+    test_home().unwrap_or_else(usual_dir)
+}
+
+/// `%LOCALAPPDATA%\DeskReplay`, or the Store copy's own folder.
+fn usual_dir() -> PathBuf {
+    store::folder().unwrap_or_else(|| local_data().join("DeskReplay"))
 }
 
 /// `%LOCALAPPDATA%`: where programs keep things for this person on this PC.

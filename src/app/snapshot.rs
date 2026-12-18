@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use deskreplay::picture::Picture;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
@@ -13,6 +14,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
+
+use super::badge::{self, Face, Message};
 
 pub const STEP_MS: u32 = 2500;
 const PAGES: usize = 6;
@@ -34,6 +37,44 @@ pub fn step(window: HWND, page: usize) -> Option<usize> {
     let taken = taken + 1;
     PLAN.with(|p| *p.borrow_mut() = Some((dir, taken)));
     (taken < PAGES).then_some(taken)
+}
+
+/// Saves a picture of each kind of badge, with made-up words and a made-up clip.
+pub fn save_badges() {
+    let Some((dir, _)) = PLAN.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let name = "Night Race 2026-12-18 21-04-11";
+    let problem = "The disk with the clips folder is full. Free some space, then save again.";
+    let badges = [
+        Message {
+            note: "2:00 · 290 MB".into(),
+            ..Message::new(Face::Clip(Some(Picture::sample())), "Clip saved", name)
+        },
+        Message {
+            note: "2:00 · 290 MB".into(),
+            ..Message::new(Face::Clip(None), "Clip saved", name)
+        },
+        Message::new(
+            Face::Symbol(badge::PAUSE),
+            "Recording paused",
+            "Nothing is recorded for now.",
+        ),
+        Message::new(
+            Face::Symbol(badge::MIC_OFF),
+            "Microphone muted",
+            "Clips do not get your voice now.",
+        ),
+        Message::new(Face::Problem, "Clip not saved", problem),
+    ];
+    for (i, message) in badges.into_iter().enumerate() {
+        let saved = badge::show_off_screen(message)
+            .map(|window| save_one(window, &dir, &format!("badge-{i}")));
+        if let Some(Err(e)) = saved {
+            super::system::log(&format!("snapshot failed: {e}"));
+        }
+    }
+    badge::close();
 }
 
 /// Saves a picture of `window` in `dir`, as `name`.bmp.

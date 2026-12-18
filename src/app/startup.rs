@@ -1,10 +1,12 @@
-//! Starting with Windows: the entry that makes Windows start the app at sign-in.
+//! Starting with Windows: the entry that makes Windows start the app at sign-in. The Store's
+//! copy has no such entry, but a line in Windows' own list.
 
 use std::path::{Path, PathBuf};
 
 use deskreplay::setup::{startup_command, turned_off_in_windows};
 
 use super::registry::{self, Keys, keys};
+use super::store;
 
 const VALUE: &str = "DeskReplay";
 
@@ -15,11 +17,17 @@ pub fn on_for_any_copy() -> bool {
 
 /// Whether Windows starts this copy of the app at sign-in.
 pub fn on_for_this_copy() -> bool {
+    if store::is_store_copy() {
+        return store::starts_with_windows();
+    }
     this_program().is_ok_and(|this| on_in(keys(), Some(&this)))
 }
 
 /// Starts this copy quietly in the tray when the person signs in, or no longer.
 pub fn set_for_this_copy(on: bool) -> Result<(), String> {
+    if store::is_store_copy() {
+        return store::start_with_windows(on);
+    }
     set(&this_program()?, on)
 }
 

@@ -6,10 +6,11 @@ use std::path::{Path, PathBuf};
 use crate::settings::{Quality, Settings};
 
 /// What a start of the program file is for. The one file is the app, its setup and its
-/// uninstaller.
+/// uninstaller. The Store's copy is always the app, which welcomes the person first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Job {
     App,
+    Welcome,
     Install,
     Remove,
 }

@@ -138,6 +138,8 @@ pub struct Settings {
     /// Windows' id of the microphone; `None` is the default one.
     pub mic_device: Option<String>,
     pub mic_volume: u32,
+    /// Takes background noise out of the microphone.
+    pub mic_clean: bool,
     /// `None` is Videos\DeskReplay.
     pub clips_folder: Option<PathBuf>,
     /// Starts each clip's name with the program that was in front, such as "Valorant".
@@ -148,7 +150,10 @@ pub struct Settings {
     pub pause_hotkey: Hotkey,
     pub mic_hotkey: Hotkey,
     pub start_with_windows: bool,
-    pub notify: bool,
+    /// The badge at the top right when a clip is saved. Problems are always told. Before
+    /// version 1.0 this was a Windows notification; who had that off gets no badge either.
+    #[serde(alias = "notify")]
+    pub badge: bool,
     /// A short sound when a clip is saved, so it is noticed during a game.
     pub save_sound: bool,
 }
@@ -175,6 +180,7 @@ impl Default for Settings {
             mic: false,
             mic_device: None,
             mic_volume: 100,
+            mic_clean: true,
             clips_folder: None,
             name_after_app: true,
             folder_per_game: true,
@@ -183,7 +189,7 @@ impl Default for Settings {
             pause_hotkey: Hotkey::ctrl_shift(VK_F1 + 8),
             mic_hotkey: Hotkey::ctrl_shift(VK_F1 + 7),
             start_with_windows: false,
-            notify: true,
+            badge: true,
             save_sound: true,
         }
     }
@@ -270,6 +276,7 @@ impl Settings {
                 s.mic,
                 s.mic_device.clone(),
                 s.mic_volume,
+                s.mic_clean,
             )
         };
         recording(self) != recording(old) || sound(self) != sound(old)
@@ -325,6 +332,23 @@ mod tests {
         let path = dir.join("settings.json");
         std::fs::write(&path, r#"{"keep_minutes": 5, "clip_seconds": 60}"#).unwrap();
         assert_eq!(Settings::load(&path).replay_seconds(), 300);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn who_had_the_old_notification_off_gets_no_badge() {
+        let dir = std::env::temp_dir().join(format!("deskreplay-badge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        for (file, badge) in [
+            (r#"{"notify": false}"#, false),
+            (r#"{"notify": true}"#, true),
+            (r#"{"badge": false}"#, false),
+            ("{}", true),
+        ] {
+            std::fs::write(&path, file).unwrap();
+            assert_eq!(Settings::load(&path).badge, badge, "{file}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -408,7 +432,7 @@ mod tests {
         let old = Settings::default();
         assert!(
             !Settings {
-                notify: false,
+                badge: false,
                 start_with_windows: true,
                 ..old.clone()
             }
@@ -424,6 +448,13 @@ mod tests {
         assert!(
             Settings {
                 mic: true,
+                ..old.clone()
+            }
+            .needs_restart(&old)
+        );
+        assert!(
+            Settings {
+                mic_clean: false,
                 ..old.clone()
             }
             .needs_restart(&old)

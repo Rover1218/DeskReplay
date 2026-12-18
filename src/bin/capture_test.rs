@@ -113,6 +113,7 @@ fn parse() -> Result<Args, String> {
             system: sound,
             mic,
             mic_device: None,
+            mic_clean: true,
             volumes: Volumes {
                 system: 1.0,
                 mic: 1.0,
