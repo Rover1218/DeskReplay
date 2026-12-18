@@ -1,6 +1,7 @@
 //! For pictures of DeskReplay that anybody may see: a test copy started with
 //! `DESKREPLAY_SAMPLE=144` shows made-up names in place of this PC's devices and folders, and
-//! Windows' own blue. The number is its size, in dots per inch; 96 is 100%.
+//! Windows' own blue. The number is its size, in dots per inch; 96 is 100%. The graphics
+//! chips stay real, since the RAM it shows depends on them, and so does all of This PC.
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +28,7 @@ pub fn is_on() -> bool {
 
 /// How big the app draws its windows, in dots per inch.
 pub fn dpi() -> u32 {
+    // SAFETY: it takes nothing and can be called at any time.
     size().unwrap_or_else(|| unsafe { GetDpiForSystem() })
 }
 
@@ -43,8 +45,12 @@ pub fn folder_text(folder: &Path) -> String {
 
 /// The folder as it would be for somebody else.
 fn made_up(folder: &Path, home: Option<PathBuf>, person: Option<PathBuf>) -> PathBuf {
-    let local = Path::new(PERSON).join("AppData").join("Local");
-    for (real, shown) in [(home, local), (person, PERSON.into())] {
+    let videos = home.as_ref().map(|home| home.join(system::VIDEOS));
+    for (real, shown) in [
+        (videos, Path::new(PERSON).join(system::VIDEOS)),
+        (home, Path::new(PERSON).join("AppData").join("Local")),
+        (person, PERSON.into()),
+    ] {
         if let Some(rest) = real.and_then(|real| folder.strip_prefix(real).ok()) {
             return shown.join(rest);
         }
@@ -99,6 +105,10 @@ mod tests {
         for (folder, shown) in [
             (
                 r"C:\Users\Real Name\Videos\DeskReplay",
+                r"C:\Users\You\Videos\DeskReplay",
+            ),
+            (
+                r"E:\Tests\Home\Videos\DeskReplay",
                 r"C:\Users\You\Videos\DeskReplay",
             ),
             (

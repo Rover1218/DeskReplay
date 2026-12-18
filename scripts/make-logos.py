@@ -1,5 +1,5 @@
 """The logos for the Store's package and the README, drawn by the app's own icon code at each
-size, so none is scaled.
+size, so none is scaled up.
 
     python scripts/make-logos.py        (needs Pillow)
 """
@@ -42,7 +42,8 @@ def main():
         # The same without a coloured plate behind it, on dark and on light.
         for form in ("", "_altform-unplated", "_altform-lightunplated"):
             save(drawn, ASSETS, f"Square44x44Logo.targetsize-{size}{form}.png")
-    save(icon(176), PICTURES, "logo.png")
+    # Large, since the pictures and the film show it too (film.py makes it smaller).
+    save(icon(512), PICTURES, "logo.png")
 
 
 if __name__ == "__main__":

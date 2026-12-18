@@ -51,7 +51,8 @@ saves a picture of each page of its window and closes.
 ### The pictures
 
 With `DESKREPLAY_SAMPLE` set to a scale such as `144`, a test copy shows made-up
-clips and devices. `python scripts\pictures.py` uses that to make the pictures in
+folders, speakers and microphones. Its graphics chips and the This PC page stay real.
+`python scripts\pictures.py` uses that to make the pictures in
 `docs\pictures`, and `python scripts\film.py` makes the film. They need Python with
 Pillow and NumPy, and the film needs FFmpeg.
 

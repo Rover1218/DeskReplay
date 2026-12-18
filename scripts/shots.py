@@ -29,6 +29,8 @@ CLIPS = [
     ("Sky Islands", 60 * 23 + 17, 97, 203),
     ("Desktop", 60 * 47, 120, 88),
 ]
+# When these pictures are made: the same for all of them, so that they fit together.
+NOW = datetime.now()
 # At most this long for the app to take all its pictures.
 LONGEST = 60
 
@@ -53,9 +55,8 @@ def make_bigger(path, size):
 
 def make_clips(folder, clips):
     """Their times are just before now, so the list says "Today" and "Yesterday"."""
-    now = datetime.now()
     for game, minutes, seconds, megabytes in clips:
-        when = now - timedelta(minutes=minutes, seconds=minutes % 47)
+        when = NOW - timedelta(minutes=minutes, seconds=minutes % 47)
         path = folder / game / f"{game} {when:%Y-%m-%d %H-%M-%S}.mp4"
         path.parent.mkdir(parents=True, exist_ok=True)
         short_video(path, seconds)
@@ -69,14 +70,14 @@ def settings(clips):
             "mic": False, "system_sound": True, "start_with_windows": False}
 
 
-def take(theme, dpi, *flags):
+def take(theme, dpi, *flags, clips=CLIPS):
     """Runs a test copy until it has saved its pictures; returns them by file name."""
     with tempfile.TemporaryDirectory(prefix="deskreplay-", ignore_cleanup_errors=True) as place:
         place = Path(place)
         home, out = place / "home", place / "out"
         home.mkdir()
         if "--setup" not in flags:  # a new install has no settings yet
-            make_clips(home / "clips", CLIPS)
+            make_clips(home / "clips", clips)
             (home / "settings.json").write_text(json.dumps(settings(home / "clips")))
         env = {**os.environ, "DESKREPLAY_HOME": str(home), "DESKREPLAY_SAMPLE": str(dpi),
                "DESKREPLAY_THEME": theme}
@@ -86,11 +87,11 @@ def take(theme, dpi, *flags):
         return {f.stem: Image.open(f).convert("RGB") for f in sorted(out.glob("*.bmp"))}
 
 
-def windows(theme, dpi=144):
+def windows(theme, dpi=144, clips=CLIPS):
     """The pages of the main window, by name, and the badges."""
-    made = take(theme, dpi)
+    made = take(theme, dpi, clips=clips)
     pages = {name: as_window(made[f"page-{i}"], dpi) for i, name in enumerate(PAGES)}
-    names = OTHER_BADGES + [f"clip-{i}" for i in range(len(CLIPS))]
+    names = OTHER_BADGES + [f"clip-{i}" for i in range(len(clips))]
     badges = {name: rounded(made[f"badge-{i}"], 8 * dpi / 96) for i, name in enumerate(names)}
     return pages, badges
 

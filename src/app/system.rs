@@ -25,7 +25,8 @@ const LOG_LIMIT: u64 = 1024 * 1024;
 /// `DESKREPLAY_HOME`: a test copy keeps everything in this folder instead of the usual
 /// places, so it never touches the real settings. A name alone is a folder in the usual one.
 pub fn test_home() -> Option<PathBuf> {
-    std::env::var_os("DESKREPLAY_HOME").map(|home| usual_dir().join(home))
+    let home = std::env::var_os("DESKREPLAY_HOME").filter(|home| !home.is_empty())?;
+    Some(usual_dir().join(home))
 }
 
 /// Settings, log and the recording buffer.
@@ -47,6 +48,8 @@ pub fn local_data() -> PathBuf {
 
 pub const SETTINGS_FILE: &str = "settings.json";
 pub const BUFFER_FOLDER: &str = "buffer";
+/// Where a test copy keeps clips, or anybody whose Windows names no such folder.
+pub const VIDEOS: &str = "Videos";
 const LOG_FILE: &str = "log.txt";
 const OLD_LOG_FILE: &str = "log.old.txt";
 const RUNNING_FILE: &str = "running";
@@ -65,9 +68,16 @@ pub fn known_folder(id: &GUID) -> Option<PathBuf> {
 
 /// `Videos\DeskReplay`.
 pub fn default_clips_folder() -> PathBuf {
-    known_folder(&FOLDERID_Videos)
-        .unwrap_or_else(|| app_dir().join("Videos"))
-        .join("DeskReplay")
+    clips_folder_for(test_home(), || known_folder(&FOLDERID_Videos))
+}
+
+/// A test copy has a `Videos` of its own, so it neither shows nor touches the real clips.
+fn clips_folder_for(home: Option<PathBuf>, videos: impl Fn() -> Option<PathBuf>) -> PathBuf {
+    match home {
+        Some(home) => home.join(VIDEOS),
+        None => videos().unwrap_or_else(|| usual_dir().join(VIDEOS)),
+    }
+    .join("DeskReplay")
 }
 
 /// Bytes free for this user on the drive that holds `path`.
@@ -244,6 +254,20 @@ pub fn fine_if_missing(result: std::io::Result<()>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_copy_never_uses_the_real_clips_folder() {
+        let videos = || Some(PathBuf::from(r"C:\Users\Somebody\Videos"));
+        let home = Some(PathBuf::from(r"E:\Tests\Home"));
+        assert_eq!(
+            clips_folder_for(home, videos),
+            Path::new(r"E:\Tests\Home\Videos\DeskReplay")
+        );
+        assert_eq!(
+            clips_folder_for(None, videos),
+            Path::new(r"C:\Users\Somebody\Videos\DeskReplay")
+        );
+    }
 
     #[test]
     fn removing_the_apps_data_leaves_everything_else() {
