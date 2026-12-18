@@ -59,11 +59,23 @@ pub fn screen_size(screens: &[Screen], s: &Settings) -> (u32, u32) {
         .map_or((1920, 1080), |x| x.size)
 }
 
+/// The size of a clip by the name that was chosen, such as 720p, wherever the app tells it.
+pub fn size_name(size: (u32, u32), max_height: u32) -> String {
+    match size {
+        (_, height) if height == max_height => format!("{height}p"),
+        (width, height) => format!("{width}×{height}"),
+    }
+}
+
 /// Names the screen's own size, so a smaller clip does not look like a fault.
 pub fn resolution_note(screen: (u32, u32), s: &Settings) -> String {
     let (width, height) = screen;
-    if output_size(screen, s.max_height).1 < height {
-        format!("Smaller than your {width}×{height} screen.")
+    let clip = output_size(screen, s.max_height);
+    if clip.1 < height {
+        format!(
+            "Clips are {}×{}. Your screen is {width}×{height}.",
+            clip.0, clip.1
+        )
     } else {
         format!("Your screen's full {width}×{height}.")
     }
@@ -95,6 +107,15 @@ mod tests {
     }
 
     #[test]
+    fn a_clips_size_has_the_name_that_was_chosen() {
+        assert_eq!(size_name((1280, 720), 720), "720p");
+        assert_eq!(size_name((1920, 1080), 1080), "1080p");
+        assert_eq!(size_name((1920, 1080), 0), "1920×1080");
+        // More was chosen than the screen has.
+        assert_eq!(size_name((1920, 1080), 1440), "1920×1080");
+    }
+
+    #[test]
     fn a_resolution_below_the_screens_says_so() {
         let note = |max_height| {
             let s = Settings {
@@ -103,7 +124,7 @@ mod tests {
             };
             resolution_note((1920, 1080), &s)
         };
-        assert_eq!(note(720), "Smaller than your 1920×1080 screen.");
+        assert_eq!(note(720), "Clips are 1280×720. Your screen is 1920×1080.");
         for most in [0, 1080, 1440] {
             assert_eq!(note(most), "Your screen's full 1920×1080.");
         }

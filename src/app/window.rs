@@ -16,7 +16,7 @@ use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
-use super::choices::{FRAME_RATE, QUALITY, RESOLUTION, resolution_note, screen_size};
+use super::choices::{FRAME_RATE, QUALITY, RESOLUTION, resolution_note, screen_size, size_name};
 use super::cliplist::{self, ClipRow};
 use super::engine::{Engine, Status};
 use super::look::{self, Fonts, Kind, scale};
@@ -955,9 +955,8 @@ impl MainWindow {
         scene::set_row(RESOLUTION_ROW, Some(&resolution_note(screen, s)), None);
         let bits = u64::from(s.bitrate(size));
         let quality = format!(
-            "Records {}×{} at {:.0} Mbit/s.",
-            size.0,
-            size.1,
+            "Records {} at {:.0} Mbit/s.",
+            size_name(size, s.max_height),
             bits as f64 / 1e6
         );
         scene::set_row(QUALITY_ROW, Some(&quality), None);
@@ -1194,8 +1193,9 @@ fn plan_text(plan: &Plan, s: &Settings, name_screen: bool) -> String {
         chip
     };
     format!(
-        "{}×{} at {} FPS · {sound}\n{by}",
-        plan.size.0, plan.size.1, s.fps
+        "{} at {} FPS · {sound}\n{by}",
+        size_name(plan.size, s.max_height),
+        s.fps
     )
 }
 
