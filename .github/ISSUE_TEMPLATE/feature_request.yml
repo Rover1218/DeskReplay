@@ -1,0 +1,27 @@
+name: Feature idea
+description: Something new for DeskReplay, or a change to what is there.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! DeskReplay tries to stay small and light, so not every idea can go in, but every one is read.
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: What should DeskReplay do, and where (while recording, in its window, in the setup...)?
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why?
+      description: What would it help you do? What do you do today instead?
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: A sketch, a picture, or how another app does it.

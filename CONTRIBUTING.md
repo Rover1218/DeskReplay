@@ -1,0 +1,81 @@
+# Contributing to DeskReplay
+
+Thanks for wanting to help! Bug reports, ideas and code are all welcome. So are
+reports of how it runs on your PC, above all with AMD graphics.
+
+## Before you start
+
+- **Found a bug?** [Open an issue](https://github.com/Rover1218/DeskReplay/issues/new/choose)
+  with what you did, what happened, and your DeskReplay and Windows versions.
+- **Want to change something big?** Open an issue before you write the code, so we
+  can agree on the idea first.
+- **Found a security problem?** Don't open an issue; see [SECURITY.md](SECURITY.md).
+
+Some things DeskReplay won't do, so please don't spend time on them:
+
+- put anything into games or hook them (anti-cheat may react);
+- get around protected video;
+- go online;
+- hold raw video in RAM, or encode a clip a second time to save it;
+- bring along a browser, FFmpeg or another large runtime.
+
+## Building
+
+You need Windows 11, [Rust](https://rustup.rs) and the Visual Studio C++ build
+tools.
+
+```powershell
+git clone https://github.com/Rover1218/DeskReplay
+cd DeskReplay
+cargo test
+cargo build --release
+```
+
+`target\release\deskreplay.exe` is the app; with "setup" in its name it is the
+setup. How the code is put together is in
+[docs/how-it-works.md](docs/how-it-works.md).
+
+### Trying your change
+
+Run a copy of its own, so your everyday one keeps its settings:
+
+```powershell
+$env:DESKREPLAY_HOME = "Try"
+.\target\release\deskreplay.exe
+```
+
+A name alone is a folder in `%LOCALAPPDATA%\DeskReplay`; a full path works too.
+`DESKREPLAY_THEME` can be `light` or `dark`. With `--snapshot some\folder` the app
+saves a picture of each page of its window and closes.
+
+### The pictures
+
+With `DESKREPLAY_SAMPLE` set to a scale such as `144`, a test copy shows made-up
+clips and devices. `python scripts\pictures.py` uses that to make the pictures in
+`docs\pictures`, and `python scripts\film.py` makes the film. They need Python with
+Pillow and NumPy, and the film needs FFmpeg.
+
+## Making a change
+
+- Keep each pull request to one fix or one feature.
+- `cargo test` must pass, `cargo clippy --all-targets -- -D warnings` must say
+  nothing, and the code is formatted with `cargo fmt`.
+- Add tests for what you change: work out decisions and positions in plain
+  functions and test those.
+- Every `unsafe` block has a `SAFETY` comment that says why it is sound.
+- Keep an eye on the RAM: low use is what DeskReplay is for. `capture_test`
+  measures the recorder without recording your screen:
+  `cargo run --release --bin capture_test -- --source synthetic --no-clip`. Only
+  claim numbers you measured, and say on which PC.
+- A new library needs a good reason and a licence that fits MIT. Afterwards run
+  `python scripts\notices.py` to update the licence notices.
+- Comments are short, plain English that says *why*.
+- Commit messages start with `feat:`, `fix:`, `docs:`, `test:`, `chore:` or
+  `refactor:`, and don't name AI tools as co-authors.
+- Never put anything from your own PC (names, files, window titles, what is on
+  your screen) into pictures, tests or logs.
+
+## Code of conduct
+
+Please be kind and patient with everyone here. See
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
