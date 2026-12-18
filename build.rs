@@ -1,5 +1,6 @@
-//! Link settings, and the app's icon put into the program file (for Explorer, Start and the
-//! taskbar). The icon is drawn by `src/icon.rs` at each size Windows uses, so none is scaled.
+//! Link settings, and what Windows shows of the program file: the app's icon (for Explorer,
+//! Start and the taskbar) and its name and version (for Task Manager's list of startup apps).
+//! The icon is drawn by `src/icon.rs` at each size Windows uses, so none is scaled.
 
 #[allow(dead_code)]
 #[path = "src/icon.rs"]
@@ -16,6 +17,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     // The NVIDIA driver only reads this flag if the program exports it.
     println!("cargo:rustc-link-arg-bins=/EXPORT:NvOptimusEnablement");
+    // Windows' own files come from its own folder only. The setup file runs from wherever it
+    // was downloaded to, and a file planted beside it must not be loaded instead.
+    println!("cargo:rustc-link-arg-bin=deskreplay=/DEPENDENTLOADFLAG:0x800");
     // The app's window uses the modern look of Windows' standard controls (version 6).
     println!("cargo:rustc-link-arg-bin=deskreplay=/MANIFEST:EMBED");
     println!(
@@ -71,6 +75,7 @@ fn size_byte(size: u32) -> u8 {
 fn resources(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
     const ICON: u16 = 3;
     const GROUP_ICON: u16 = 14;
+    const VERSION: u16 = 16;
     // The empty entry every .res file starts with.
     let mut out = Vec::new();
     resource(&mut out, 0, 0, 0, &[]);
@@ -90,7 +95,85 @@ fn resources(images: &[(u32, Vec<u8>)]) -> Vec<u8> {
         group.extend((n as u16 + 1).to_le_bytes());
     }
     resource(&mut out, GROUP_ICON, 1, 0x1030, &group);
+    resource(&mut out, VERSION, 1, 0x0030, &version_info());
     out
+}
+
+/// The program's name and version, as Windows shows them in Properties and Task Manager.
+fn version_info() -> Vec<u8> {
+    /// US English, in Unicode.
+    const LANGUAGE: [u16; 2] = [0x0409, 0x04B0];
+    let version = std::env::var("CARGO_PKG_VERSION").expect("cargo sets the version");
+    let mut parts = version.split('.').map(|n| n.parse().unwrap_or(0u32));
+    let mut part = || parts.next().unwrap_or(0);
+    let numbers = [part() << 16 | part(), part() << 16];
+    let fixed: Vec<u8> = [
+        0xFEEF_04BD,
+        0x0001_0000,
+        numbers[0],
+        numbers[1],
+        numbers[0],
+        numbers[1],
+        0x3F,
+        0,
+        0x0004_0004, // For Windows NT.
+        1,           // A program.
+        0,
+        0,
+        0,
+    ]
+    .iter()
+    .flat_map(|n: &u32| n.to_le_bytes())
+    .collect();
+    let strings = [
+        ("FileDescription", "DeskReplay"),
+        ("FileVersion", &version),
+        ("InternalName", "DeskReplay"),
+        ("OriginalFilename", "DeskReplay.exe"),
+        ("ProductName", "DeskReplay"),
+        ("ProductVersion", &version),
+    ]
+    .map(|(name, text)| {
+        let value = wide(text);
+        version_block(name, true, value.len() / 2, &value, &[])
+    });
+    let table = version_block("040904B0", true, 0, &[], &strings);
+    let strings = version_block("StringFileInfo", true, 0, &[], &[table]);
+    let language: Vec<u8> = LANGUAGE.map(u16::to_le_bytes).concat();
+    let language = version_block("Translation", false, language.len(), &language, &[]);
+    let languages = version_block("VarFileInfo", true, 0, &[], &[language]);
+    let children = [strings, languages];
+    version_block("VS_VERSION_INFO", false, fixed.len(), &fixed, &children)
+}
+
+/// One block of the version details: its sizes and name, then its value and the blocks in it,
+/// each starting on a multiple of four bytes. `units` is the value's size, in letters for text.
+fn version_block(
+    name: &str,
+    text: bool,
+    units: usize,
+    value: &[u8],
+    children: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut out = vec![0, 0];
+    out.extend((units as u16).to_le_bytes());
+    out.extend(u16::from(text).to_le_bytes());
+    out.extend(wide(name));
+    for part in std::iter::once(value).chain(children.iter().map(Vec::as_slice)) {
+        out.resize(out.len().next_multiple_of(4), 0);
+        out.extend(part);
+    }
+    let length = out.len() as u16;
+    out[..2].copy_from_slice(&length.to_le_bytes());
+    out
+}
+
+/// Text as Windows keeps it, with a zero at the end.
+fn wide(text: &str) -> Vec<u8> {
+    text.encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 /// One resource with a numbered type and name, in the .res layout.

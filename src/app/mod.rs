@@ -7,11 +7,15 @@
 mod cliplist;
 mod combo;
 mod engine;
+mod install;
 mod look;
+mod registry;
 mod report;
 mod scene;
+mod setup;
 mod shortcut;
 mod snapshot;
+mod startup;
 mod system;
 mod theme;
 mod tray;
@@ -27,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use deskreplay::library::{length_text, size_text};
 use deskreplay::settings::{Hotkey, Settings};
+use deskreplay::setup::Job;
 use deskreplay::win::{
     MediaFoundation, audio, detect, keep_full_speed, use_com, use_real_pixels,
     with_main_screen_scale,
@@ -54,26 +59,32 @@ use shortcut::modifiers;
 use tray::{Item, Light, Tray};
 use window::{Choices, MainWindow};
 
-/// The names that make the app one of a kind: the lock held while it runs, and the class of
-/// its hidden window.
+/// The names that make the app one of a kind: the locks held while it or its setup runs, and
+/// the classes of its hidden window and of its setup window.
 struct Names {
     running: PCWSTR,
     host: PCWSTR,
+    setup_running: PCWSTR,
+    setup: PCWSTR,
 }
 
 impl Names {
     /// A test copy with its own home has other names, so it can run beside the everyday copy
     /// and neither opens the other's window.
     fn of_this_copy() -> Self {
-        if std::env::var_os("DESKREPLAY_HOME").is_some() {
+        if system::test_home().is_some() {
             Self {
                 running: w!("Local\\DeskReplay.Running.Test"),
                 host: w!("DeskReplay.Host.Test"),
+                setup_running: w!("Local\\DeskReplay.Setup.Running.Test"),
+                setup: w!("DeskReplay.Setup.Test"),
             }
         } else {
             Self {
                 running: w!("Local\\DeskReplay.Running"),
                 host: w!("DeskReplay.Host"),
+                setup_running: w!("Local\\DeskReplay.Setup.Running"),
+                setup: w!("DeskReplay.Setup"),
             }
         }
     }
@@ -165,42 +176,68 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 }
 
 fn settings_path() -> PathBuf {
-    system::app_dir().join("settings.json")
+    system::app_dir().join(system::SETTINGS_FILE)
 }
 
-/// Starts the app; returns the process exit code.
+/// Runs the app, or its setup; returns the process exit code.
 pub fn run() -> i32 {
     use_real_pixels();
     std::panic::set_hook(Box::new(|info| system::log(&format!("crash: {info}"))));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let program = std::env::current_exe().unwrap_or_default();
+    match Job::of(&program, &args) {
+        Job::App => run_app(&args),
+        job => setup::run(job, &args),
+    }
+}
+
+/// The folder given after `flag`.
+fn folder_after(flag: &str, args: &[String]) -> Option<PathBuf> {
+    let at = args.iter().position(|a| a == flag)?;
+    args.get(at + 1).map(PathBuf::from)
+}
+
+/// Takes the lock called `name` until the program ends; false if another copy has it.
+fn only_copy(name: PCWSTR) -> bool {
+    // Never closed: Windows lets go of the lock when the program ends.
+    let lock = unsafe { CreateMutexW(None, true, name) };
+    lock.is_err() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS
+}
+
+/// Readies COM for a thread with windows, or one that uses the shell.
+fn use_window_com() {
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+}
+
+/// What every window of the app needs first.
+fn start_window_parts() {
+    use_window_com();
+    let controls = INITCOMMONCONTROLSEX {
+        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
+    };
+    let _ = unsafe { InitCommonControlsEx(&controls) };
+}
+
+fn run_app(args: &[String]) -> i32 {
     if let Err(e) = keep_full_speed() {
         system::log(&format!(
             "Windows may slow recording down in the background: {}",
             e.message()
         ));
     }
-    let args: Vec<String> = std::env::args().collect();
     let background = args.iter().any(|a| a == "--background");
-    let snapshot_dir = args
-        .iter()
-        .position(|a| a == "--snapshot")
-        .and_then(|i| args.get(i + 1))
-        .map(PathBuf::from);
+    let snapshot_dir = folder_after("--snapshot", args);
 
     // One copy at a time; a second start shows the first one's window.
     let names = Names::of_this_copy();
-    let _single = unsafe { CreateMutexW(None, true, names.running) };
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    if !only_copy(names.running) {
         if let Ok(host) = unsafe { FindWindowW(names.host, PCWSTR::null()) } {
             let _ = unsafe { PostMessageW(Some(host), WM_SHOW, WPARAM(0), LPARAM(0)) };
         }
         return 0;
     }
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let controls = INITCOMMONCONTROLSEX {
-        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
-    };
-    let _ = unsafe { InitCommonControlsEx(&controls) };
+    start_window_parts();
     let _media = match MediaFoundation::start() {
         Ok(mf) => Some(mf),
         Err(e) => {
@@ -272,7 +309,7 @@ fn start_app(host: HWND) {
     let crashed = system::mark_running();
     let path = settings_path();
     let mut settings = Settings::load(&path);
-    settings.start_with_windows = system::starts_with_windows();
+    settings.start_with_windows = startup::on_for_this_copy();
     let keys = register_hotkeys(host, &settings);
     let mut tray = Tray::new(host, unsafe { GetSystemMetrics(SM_CXSMICON) });
     let tip = "DeskReplay: starting".to_string();
@@ -490,7 +527,7 @@ impl App {
         let mut problems = Vec::new();
         let old = self.engine.settings.clone();
         if new.start_with_windows != old.start_with_windows
-            && let Err(e) = system::set_start_with_windows(new.start_with_windows)
+            && let Err(e) = startup::set_for_this_copy(new.start_with_windows)
         {
             problems.push(format!("Starting with Windows could not be changed: {e}"));
             new.start_with_windows = old.start_with_windows;

@@ -2,8 +2,8 @@
 //! drop-downs, shortcut boxes and clip list keep their own state in `combo`, `shortcut` and
 //! `cliplist`.
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, HFONT};
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -130,6 +130,23 @@ pub fn enable(hwnd: HWND, on: bool) {
 
 pub fn show(hwnd: HWND, on: bool) {
     let _ = unsafe { ShowWindow(hwnd, if on { SW_SHOW } else { SW_HIDE }) };
+}
+
+/// Moves a control to where `other`, in the same window, is.
+pub fn move_over(hwnd: HWND, other: HWND) {
+    let mut rect = RECT::default();
+    unsafe {
+        let Ok(parent) = GetParent(other) else { return };
+        let mut corner = POINT::default();
+        if GetWindowRect(other, &mut rect).is_err()
+            || !ClientToScreen(parent, &mut corner).as_bool()
+        {
+            return;
+        }
+        let (x, y) = (rect.left - corner.x, rect.top - corner.y);
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let _ = SetWindowPos(hwnd, None, x, y, 0, 0, flags);
+    }
 }
 
 pub fn set_slider(hwnd: HWND, value: u32) {

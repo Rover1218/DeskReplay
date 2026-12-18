@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GdiFlush, GetDC, ReleaseDC, SelectObject,
@@ -21,19 +22,24 @@ thread_local! {
 }
 
 pub fn begin(dir: PathBuf) {
-    let _ = std::fs::create_dir_all(&dir);
     PLAN.with(|p| *p.borrow_mut() = Some((dir, 0)));
 }
 
 /// Saves the page now shown; returns the next page to show, or `None` when all are saved.
 pub fn step(window: HWND, page: usize) -> Option<usize> {
     let (dir, taken) = PLAN.with(|p| p.borrow().clone())?;
-    if let Err(e) = save(window, &dir.join(format!("page-{page}.bmp"))) {
+    if let Err(e) = save_one(window, &dir, &format!("page-{page}")) {
         super::system::log(&format!("snapshot failed: {e}"));
     }
     let taken = taken + 1;
     PLAN.with(|p| *p.borrow_mut() = Some((dir, taken)));
     (taken < PAGES).then_some(taken)
+}
+
+/// Saves a picture of `window` in `dir`, as `name`.bmp.
+pub fn save_one(window: HWND, dir: &Path, name: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    save(window, &dir.join(format!("{name}.bmp")))
 }
 
 fn save(window: HWND, path: &Path) -> std::io::Result<()> {
@@ -60,7 +66,12 @@ fn save(window: HWND, path: &Path) -> std::io::Result<()> {
         let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
         let result = bitmap.map(|bitmap| {
             let old = SelectObject(dc, bitmap.into());
-            let _ = PrintWindow(window, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
+            // An off-screen window draws itself only when its picture is asked for, and that
+            // first picture can be copied before the drawing arrives. The second has it all.
+            for _ in 0..2 {
+                let _ = PrintWindow(window, dc, PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
+                let _ = DwmFlush();
+            }
             let _ = GdiFlush();
             // SAFETY: the section holds width × height 32-bit pixels until DeleteObject below.
             let copy = std::slice::from_raw_parts(bits.cast::<u8>(), (width * height * 4) as usize)

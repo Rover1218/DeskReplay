@@ -23,7 +23,7 @@ use deskreplay::win::{detect, use_com, verify};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use super::system::{app_dir, default_clips_folder, free_space, local_time, log};
+use super::system::{BUFFER_FOLDER, app_dir, default_clips_folder, free_space, local_time, log};
 
 /// Posted to the app's window when a background job has finished.
 pub const WM_ENGINE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
@@ -240,7 +240,7 @@ impl Engine {
     }
 
     pub fn buffer_root() -> PathBuf {
-        app_dir().join("buffer")
+        app_dir().join(BUFFER_FOLDER)
     }
 
     pub fn clips_folder(&self) -> PathBuf {

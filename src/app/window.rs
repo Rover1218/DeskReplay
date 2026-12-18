@@ -75,6 +75,7 @@ const KEYS_W: i32 = 250;
 /// Rows whose notes or looks follow the choices.
 const CHIP_ROW: At = (PAGE_VIDEO, 0, 1);
 const CAPTURE_ROW: At = (PAGE_VIDEO, 0, 2);
+const RESOLUTION_ROW: At = (PAGE_VIDEO, 0, 3);
 const QUALITY_ROW: At = (PAGE_VIDEO, 0, 5);
 const SYSTEM_VOLUME_ROW: At = (PAGE_SOUND, 0, 1);
 const MIC_DEVICE_ROW: At = (PAGE_SOUND, 1, 1);
@@ -385,7 +386,7 @@ fn create_video(b: &Builder, two_chips: bool) -> (Video, Page, Vec<HWND>) {
             ("Screen", "The screen that is recorded."),
             ("Recording chip", chip_note),
             ("How to capture", ""),
-            ("Resolution", "Smaller pictures make smaller clips."),
+            ("Resolution", ""),
             (
                 "Frame rate",
                 "The most pictures a second. A still screen needs fewer.",
@@ -884,9 +885,9 @@ impl MainWindow {
             .iter()
             .find(|x| s.screen.as_ref() == Some(&x.device))
             .or_else(|| self.screens.iter().find(|x| x.primary));
-        let size = screen.map_or((1920, 1080), |x| {
-            deskreplay::plan::output_size(x.size, s.max_height)
-        });
+        let screen = screen.map_or((1920, 1080), |x| x.size);
+        let size = deskreplay::plan::output_size(screen, s.max_height);
+        scene::set_row(RESOLUTION_ROW, Some(&resolution_note(screen, size)), None);
         let bits = u64::from(s.bitrate(size));
         let quality = format!(
             "Records {}×{} at {:.0} Mbit/s.",
@@ -1026,6 +1027,16 @@ fn chip_note(chip: ChipChoice) -> &'static str {
     }
 }
 
+/// Names the screen's own size, so a smaller clip does not look like a fault.
+fn resolution_note(screen: (u32, u32), clip: (u32, u32)) -> String {
+    let (width, height) = screen;
+    if clip.1 < height {
+        format!("Smaller than your {width}×{height} screen, so smaller files.")
+    } else {
+        format!("Your screen's full {width}×{height}.")
+    }
+}
+
 fn capture_note(capture: CaptureChoice) -> &'static str {
     match capture {
         CaptureChoice::Auto => "Picks what works best on this PC.",
@@ -1116,6 +1127,16 @@ mod tests {
             ..s
         };
         assert!(save_hint(&none, &[]).starts_with("Set a save hotkey"));
+    }
+
+    #[test]
+    fn a_resolution_below_the_screens_says_so() {
+        let screen = (1920, 1080);
+        let note = |most| resolution_note(screen, deskreplay::plan::output_size(screen, most));
+        assert!(note(720).starts_with("Smaller than your 1920×1080 screen"));
+        for most in [0, 1080, 1440] {
+            assert_eq!(note(most), "Your screen's full 1920×1080.");
+        }
     }
 
     #[test]

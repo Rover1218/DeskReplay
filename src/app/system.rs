@@ -1,5 +1,5 @@
 //! Small things the app asks Windows for: folders, free space, time, opening files,
-//! the Recycle Bin, starting with Windows, and a short log.
+//! the Recycle Bin, and a short log.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -8,9 +8,6 @@ use deskreplay::library::LocalTime;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
-};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::{
     FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
@@ -19,35 +16,49 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{GUID, HSTRING, PCWSTR, w};
 
-const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
-const RUN_VALUE: PCWSTR = w!("DeskReplay");
 const LOG_LIMIT: u64 = 1024 * 1024;
 
+/// `DESKREPLAY_HOME`: a test copy keeps everything in this folder instead of the usual
+/// places, so it never touches the real settings.
+pub fn test_home() -> Option<PathBuf> {
+    std::env::var_os("DESKREPLAY_HOME").map(PathBuf::from)
+}
+
 /// `%LOCALAPPDATA%\DeskReplay`: settings, log and the recording buffer.
-/// `DESKREPLAY_HOME` replaces it, so tests never touch the real settings.
 pub fn app_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("DESKREPLAY_HOME") {
-        return PathBuf::from(home);
-    }
+    test_home().unwrap_or_else(|| local_data().join("DeskReplay"))
+}
+
+/// `%LOCALAPPDATA%`: where programs keep things for this person on this PC.
+pub fn local_data() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join("DeskReplay")
+}
+
+pub const SETTINGS_FILE: &str = "settings.json";
+pub const BUFFER_FOLDER: &str = "buffer";
+const LOG_FILE: &str = "log.txt";
+const OLD_LOG_FILE: &str = "log.old.txt";
+const RUNNING_FILE: &str = "running";
+
+/// One of Windows' own folders, such as Videos.
+pub fn known_folder(id: &GUID) -> Option<PathBuf> {
+    let path = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
+    // SAFETY: the path is a zero-ended string that is ours to free, once.
+    let text = unsafe {
+        let text = path.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(path.0.cast()));
+        text
+    };
+    (!text.is_empty()).then(|| PathBuf::from(text))
 }
 
 /// `Videos\DeskReplay`.
 pub fn default_clips_folder() -> PathBuf {
-    let videos = unsafe { SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None) }
-        .ok()
-        .map(|p| unsafe {
-            let path = p.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(p.0.cast()));
-            PathBuf::from(path)
-        })
-        .filter(|p| !p.as_os_str().is_empty());
-    videos
+    known_folder(&FOLDERID_Videos)
         .unwrap_or_else(|| app_dir().join("Videos"))
         .join("DeskReplay")
 }
@@ -136,57 +147,6 @@ impl EncodeWide for std::ffi::OsStr {
     }
 }
 
-fn start_command() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    Some(format!("\"{}\" --background", exe.display()))
-}
-
-/// Starts the app quietly in the tray when the person signs in.
-pub fn set_start_with_windows(on: bool) -> Result<(), String> {
-    unsafe {
-        if !on {
-            let result = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
-            return if result.is_ok() || result.0 == 2 {
-                Ok(())
-            } else {
-                Err(format!("error {}", result.0))
-            };
-        }
-        let command = start_command().ok_or("the app's own path is unknown")?;
-        let wide: Vec<u16> = command.encode_utf16().chain([0]).collect();
-        let bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            RUN_VALUE,
-            REG_SZ.0,
-            Some(bytes.as_ptr().cast()),
-            bytes.len() as u32,
-        )
-        .ok()
-        .map_err(|e| e.message())
-    }
-}
-
-/// Whether Windows will start this copy of the app at sign-in.
-pub fn starts_with_windows() -> bool {
-    let mut buffer = [0u16; 1024];
-    let mut size = (buffer.len() * 2) as u32;
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            RUN_KEY,
-            RUN_VALUE,
-            RRF_RT_REG_SZ,
-            None,
-            Some(buffer.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-    };
-    let stored = String::from_utf16_lossy(&buffer[..(size as usize / 2).saturating_sub(1)]);
-    read.is_ok() && Some(stored) == start_command()
-}
-
 /// Lets the person pick a folder; `None` if they cancel.
 pub fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
     unsafe {
@@ -218,7 +178,7 @@ pub fn pick_folder(owner: HWND, start: &Path) -> Option<PathBuf> {
 
 /// Present while the app runs; still there at the next start means it did not quit properly.
 fn running_marker() -> PathBuf {
-    app_dir().join("running")
+    app_dir().join(RUNNING_FILE)
 }
 
 /// Marks the app as running; true if the last run ended without quitting properly.
@@ -236,9 +196,9 @@ pub fn mark_quit() {
 
 /// Adds a line to `log.txt`, starting a fresh file when it gets big.
 pub fn log(message: &str) {
-    let path = app_dir().join("log.txt");
+    let path = app_dir().join(LOG_FILE);
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_LIMIT) {
-        let _ = std::fs::rename(&path, path.with_extension("old.txt"));
+        let _ = std::fs::rename(&path, app_dir().join(OLD_LOG_FILE));
     }
     let t = local_time();
     let line = format!(
@@ -252,5 +212,59 @@ pub fn log(message: &str) {
         .open(path)
     {
         let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Deletes what the app keeps in `dir`: settings, log and buffer. Anything else in there, such
+/// as clips the person chose to keep in it, stays.
+pub fn remove_data(dir: &Path) -> std::io::Result<()> {
+    for file in [SETTINGS_FILE, LOG_FILE, OLD_LOG_FILE, RUNNING_FILE] {
+        fine_if_missing(std::fs::remove_file(dir.join(file)))?;
+    }
+    fine_if_missing(std::fs::remove_dir_all(dir.join(BUFFER_FOLDER)))?;
+    // Only goes if it is empty now.
+    let _ = std::fs::remove_dir(dir);
+    Ok(())
+}
+
+pub fn fine_if_missing(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removing_the_apps_data_leaves_everything_else() {
+        let dir = std::env::temp_dir().join(format!("deskreplay-data-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("buffer").join("run-1")).unwrap();
+        std::fs::write(dir.join("buffer").join("run-1").join("0.seg"), "x").unwrap();
+        for file in [
+            "settings.json",
+            "log.txt",
+            "log.old.txt",
+            "running",
+            "my clip.mp4",
+        ] {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+
+        remove_data(&dir).unwrap();
+
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left, ["my clip.mp4"]);
+
+        std::fs::remove_file(dir.join("my clip.mp4")).unwrap();
+        remove_data(&dir).unwrap();
+        assert!(!dir.exists());
+        // Nothing there at all is fine too.
+        remove_data(&dir).unwrap();
     }
 }
