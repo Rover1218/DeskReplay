@@ -386,7 +386,10 @@ fn create_video(b: &Builder, two_chips: bool) -> (Video, Page, Vec<HWND>) {
             ("Recording chip", chip_note),
             ("How to capture", ""),
             ("Resolution", "Smaller pictures make smaller clips."),
-            ("Frame rate", "Pictures a second in each clip."),
+            (
+                "Frame rate",
+                "The most pictures a second. A still screen needs fewer.",
+            ),
             ("Quality", ""),
             ("Mouse pointer", "Shows the pointer in clips."),
         ],
@@ -492,7 +495,7 @@ fn create_saving(b: &Builder) -> (Saving, Page, Vec<HWND>) {
             ),
             (
                 "A folder for each game",
-                "Clips from anything else go in \u{201C}Desktop\u{201D}.",
+                "For clips that mostly show a game. Others go in \u{201C}Desktop\u{201D}.",
             ),
         ],
     );
@@ -958,11 +961,7 @@ impl MainWindow {
         };
         ui::set_text(self.home.pause, pause);
         let (_, in_ram) = deskreplay::win::metrics::process_memory();
-        let mut memory = format!("Using {} of RAM", size_text(in_ram));
-        if let Some(rate) = engine.pictures_per_second() {
-            memory.push_str(&format!("\n{rate} new pictures a second"));
-        }
-        scene::set_memory(memory);
+        scene::set_memory(format!("Using {} of RAM", size_text(in_ram)));
     }
 
     pub fn refresh_clips(&mut self, folder: &std::path::Path, select: Option<&std::path::Path>) {

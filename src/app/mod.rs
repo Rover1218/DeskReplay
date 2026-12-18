@@ -609,29 +609,38 @@ impl App {
     fn save(&mut self, seconds: u32) {
         // Looked up afresh: a game may have gone full screen since it came to the front.
         self.note_foreground(true);
-        let app = self.last_app.1.as_ref();
-        let game = app.is_some_and(|a| self.engine.is_game(a));
-        let name = app.map(|a| a.name.clone());
-        if let Err(why) = self.engine.save(seconds, name.as_deref(), game) {
+        let front = self.last_app.1.as_ref().map(|app| self.engine.front(app));
+        if let Err(why) = self.engine.save(seconds, front) {
             self.tray.balloon("Clip not saved", &why, true);
         }
     }
 
     /// Remembers which program the user is in, ignoring this app and the taskbar. Looking
     /// it up reads the program file, so unless `fresh`, only when the program changes.
-    fn note_foreground(&mut self, fresh: bool) {
+    /// False if this app or the taskbar is in front now.
+    fn note_foreground(&mut self, fresh: bool) -> bool {
         let window = unsafe { GetForegroundWindow() };
         if window.is_invalid() || is_taskbar(window) {
-            return;
+            return false;
         }
         let mut process = 0;
         unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
         if process == 0 || process == unsafe { GetCurrentProcessId() } {
-            return;
+            return false;
         }
         if fresh || process != self.last_app.0 {
             self.last_app = (process, detect::foreground_app());
+        } else if let Some(app) = &mut self.last_app.1 {
+            app.fullscreen = detect::covers_screen(window);
         }
+        true
+    }
+
+    /// Notes what is in front, also for telling later which game a clip shows.
+    fn watch_foreground(&mut self) {
+        let in_front = self.note_foreground(false);
+        let app = self.last_app.1.as_ref().filter(|_| in_front);
+        self.engine.note_front(app);
     }
 
     /// Handles events that may also have been put off with `LATER`.
@@ -746,7 +755,7 @@ fn tick(timer: bool) {
             app.react(later);
         }
         if timer {
-            app.note_foreground(false);
+            app.watch_foreground();
             app.retry_hotkeys();
         }
         let mut notices = app.engine.events();

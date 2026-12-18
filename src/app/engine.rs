@@ -14,6 +14,7 @@ use deskreplay::mixer::Volumes;
 use deskreplay::packet::TICKS_PER_SECOND;
 use deskreplay::plan::{Chip, Method, Plan, Screen, choose};
 use deskreplay::settings::{CaptureChoice, ChipChoice, Settings};
+use deskreplay::timeline::{Front, Timeline};
 use deskreplay::win::audio::SoundOptions;
 use deskreplay::win::detect::ChipMeter;
 use deskreplay::win::gpu::Gpu;
@@ -84,9 +85,6 @@ struct Running {
     started: Instant,
     encoded: u64,
     progress_at: Instant,
-    /// New pictures counted at the last tick, and how many arrived in the second before it.
-    captured: u64,
-    rate: u64,
 }
 
 impl Running {
@@ -98,8 +96,6 @@ impl Running {
             started: now,
             encoded: 0,
             progress_at: now,
-            captured: 0,
-            rate: 0,
         }
     }
 
@@ -197,6 +193,10 @@ pub struct Engine {
     /// Moves that failed in a row; each one doubles the wait before the next try.
     switch_failures: u32,
     game_watch: GameWatch,
+    /// What was in front during the replay, to tell which game a clip is about.
+    timeline: Timeline,
+    /// When the timeline was last added to, while recording.
+    front_seen: Option<Instant>,
     meter: Option<ChipMeter>,
     watched_at: Option<Instant>,
     /// Windows' counters could not be read; not tried again before this.
@@ -230,6 +230,8 @@ impl Engine {
             no_switch_until: None,
             switch_failures: 0,
             game_watch: GameWatch::new(false),
+            timeline: Timeline::default(),
+            front_seen: None,
             meter: None,
             watched_at: None,
             no_meter_until: None,
@@ -250,11 +252,6 @@ impl Engine {
 
     pub fn is_saving(&self) -> bool {
         !self.saving.is_empty()
-    }
-
-    /// New pictures in the last second: about the frame rate while something moves.
-    pub fn pictures_per_second(&self) -> Option<u64> {
-        self.running.as_ref().map(|r| r.rate)
     }
 
     pub fn start(&mut self) {
@@ -440,9 +437,6 @@ impl Engine {
             }
         }
         if let Some(running) = &mut self.running {
-            let captured = running.recorder.counters.captured.load(Ordering::Relaxed);
-            running.rate = captured - running.captured;
-            running.captured = captured;
             if let Some(error) = running.recorder.errors().first() {
                 let why = format!("Recording stopped: {error}");
                 return Some(self.problem(why));
@@ -522,6 +516,8 @@ impl Engine {
         self.plan = Some(started.plan);
         self.last_store = None;
         self.earlier.clear();
+        self.timeline.clear();
+        self.front_seen = None;
         self.status = Status::Recording;
         self.running = Some(Running::new(started.recorder, started.dir));
     }
@@ -605,9 +601,7 @@ impl Engine {
         }
         self.earlier.retain(|e| e.dir != old.dir);
         // It was not checked while the other chip started: count from now.
-        let counters = &old.recorder.counters;
-        old.encoded = counters.encoded.load(Ordering::Relaxed);
-        old.captured = counters.captured.load(Ordering::Relaxed);
+        old.encoded = old.recorder.counters.encoded.load(Ordering::Relaxed);
         old.progress_at = Instant::now();
         self.plan = old_plan;
         self.running = Some(old);
@@ -691,8 +685,29 @@ impl Engine {
         }
     }
 
+    /// Adds what is in front now to the timeline; `None` is the desktop or this app.
+    pub fn note_front(&mut self, app: Option<&detect::App>) {
+        if self.running.is_none() {
+            self.front_seen = None;
+            return;
+        }
+        let now = Instant::now();
+        let before = self.front_seen.replace(now).unwrap_or(now);
+        let front = app.map(|a| self.front(a));
+        let keep = Duration::from_secs(self.settings.replay_seconds().into());
+        self.timeline.add(front, now - before, keep);
+    }
+
+    /// `app` as the timeline wants it.
+    pub fn front<'a>(&self, app: &'a detect::App) -> Front<'a> {
+        Front {
+            name: &app.name,
+            game: self.is_game(app),
+        }
+    }
+
     /// Whether `app` is a game, so its clips go in a folder named after it.
-    pub fn is_game(&self, app: &detect::App) -> bool {
+    fn is_game(&self, app: &detect::App) -> bool {
         is_game(&InFront {
             listed: app.listed_game,
             fullscreen: app.fullscreen,
@@ -715,9 +730,10 @@ impl Engine {
         }
     }
 
-    /// Saves the last `seconds` as a clip in the background. `app` is the program in front,
-    /// which names the clip if the person wants that; `game` says whether it is a game.
-    pub fn save(&mut self, seconds: u32, app: Option<&str>, game: bool) -> Result<(), String> {
+    /// Saves the last `seconds` as a clip in the background. It goes in the folder of the
+    /// game most of the replay shows, or else of `front`, the program in front, if that is a
+    /// game. The same program names the clip if the person wants that.
+    pub fn save(&mut self, seconds: u32, front: Option<Front>) -> Result<(), String> {
         let current = self
             .running
             .as_ref()
@@ -731,11 +747,12 @@ impl Engine {
             .map(|e| e.store.clone())
             .chain(std::iter::once(current))
             .collect();
-        let folder = self.folder_for(app.filter(|_| game));
+        let subject = self.timeline.subject(front);
+        let folder = self.folder_for(subject.filter(|s| s.game).map(|s| s.name));
         std::fs::create_dir_all(&folder)
             .map_err(|e| format!("Cannot use {}: {e}", folder.display()))?;
-        let app = app.filter(|_| self.settings.name_after_app);
-        let name = clip_name(app, local_time());
+        let program = subject.filter(|_| self.settings.name_after_app);
+        let name = clip_name(program.map(|s| s.name), local_time());
         let mut path = unique_path(&folder, &name);
         // Two saves within the same second must not pick the same name.
         let mut n = 2;

@@ -55,7 +55,7 @@ pub const LIST: Rect = (X + 1, CLIPS.1 + 1, W - 2, CLIPS.3 - 2);
 const SCROLLED: Rect = (X - 8, TOP - 6, W + 36, HEIGHT - TOP + 6);
 /// The bar that offers to apply changes, and the side menu's footer.
 pub const BAR: Rect = (X, HEIGHT - 60, W, 48);
-const MEMORY: Rect = (22, HEIGHT - 104, NAV_W - 36, 40);
+const MEMORY: Rect = (22, HEIGHT - 84, NAV_W - 36, 20);
 
 /// One setting: a title and a note at the left, its control at the right.
 pub struct Row {

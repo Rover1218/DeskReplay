@@ -349,7 +349,8 @@ fn description(path: &str) -> Option<String> {
     }
 }
 
-fn covers_screen(window: HWND) -> bool {
+/// Whether the window covers its whole screen, as games usually do.
+pub fn covers_screen(window: HWND) -> bool {
     unsafe {
         let mut rect = RECT::default();
         let mut info = MONITORINFO {
