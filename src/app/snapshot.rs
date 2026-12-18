@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use deskreplay::library::ClipFile;
 use deskreplay::picture::Picture;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -18,7 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTEN
 use super::badge::{self, Face, Message};
 
 pub const STEP_MS: u32 = 2500;
-const PAGES: usize = 6;
+/// The pages after the first. That one comes again at the end, because it shows how much RAM
+/// the app uses, and that settles only some seconds after the start.
+const NEXT: [usize; 6] = [1, 2, 3, 4, 5, 0];
 
 thread_local! {
     static PLAN: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };
@@ -34,27 +37,21 @@ pub fn step(window: HWND, page: usize) -> Option<usize> {
     if let Err(e) = save_one(window, &dir, &format!("page-{page}")) {
         super::system::log(&format!("snapshot failed: {e}"));
     }
-    let taken = taken + 1;
-    PLAN.with(|p| *p.borrow_mut() = Some((dir, taken)));
-    (taken < PAGES).then_some(taken)
+    PLAN.with(|p| *p.borrow_mut() = Some((dir, taken + 1)));
+    NEXT.get(taken).copied()
 }
 
-/// Saves a picture of each kind of badge, with made-up words and a made-up clip.
-pub fn save_badges() {
+/// Saves a picture of each kind of badge, with made-up words and a made-up clip; then one for
+/// each of `clips`.
+pub fn save_badges(clips: &[ClipFile]) {
     let Some((dir, _)) = PLAN.with(|p| p.borrow().clone()) else {
         return;
     };
     let name = "Night Race 2026-12-18 21-04-11";
     let problem = "The disk with the clips folder is full. Free some space, then save again.";
     let badges = [
-        Message {
-            note: "2:00 · 290 MB".into(),
-            ..Message::new(Face::Clip(Some(Picture::sample())), "Clip saved", name)
-        },
-        Message {
-            note: "2:00 · 290 MB".into(),
-            ..Message::new(Face::Clip(None), "Clip saved", name)
-        },
+        Message::saved(Some(Picture::sample()), name, 120.0, 290 << 20),
+        Message::saved(None, name, 120.0, 290 << 20),
         Message::new(
             Face::Symbol(badge::PAUSE),
             "Recording paused",
@@ -67,7 +64,11 @@ pub fn save_badges() {
         ),
         Message::new(Face::Problem, "Clip not saved", problem),
     ];
-    for (i, message) in badges.into_iter().enumerate() {
+    let of_clips = clips.iter().map(|c| {
+        let seconds = c.seconds.unwrap_or_default();
+        Message::saved(Some(Picture::sample()), &c.name, seconds, c.bytes)
+    });
+    for (i, message) in badges.into_iter().chain(of_clips).enumerate() {
         let saved = badge::show_off_screen(message)
             .map(|window| save_one(window, &dir, &format!("badge-{i}")));
         if let Some(Err(e)) = saved {

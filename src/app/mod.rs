@@ -13,6 +13,7 @@ mod install;
 mod look;
 mod registry;
 mod report;
+mod sample;
 mod scene;
 mod setup;
 mod shortcut;
@@ -32,7 +33,6 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use deskreplay::library::{length_text, size_text};
 use deskreplay::settings::{Hotkey, Settings};
 use deskreplay::setup::Job;
 use deskreplay::win::{
@@ -52,7 +52,6 @@ use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
     InitCommonControlsEx, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR,
 };
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -562,10 +561,12 @@ impl App {
             .unwrap_or_default();
         match &clip.warning {
             Some(warning) => self.alert("Clip saved, but check it", &format!("{name}\n{warning}")),
-            None => self.badge(badge::Message {
-                note: format!("{} · {}", length_text(clip.seconds), size_text(clip.bytes)),
-                ..badge::Message::new(badge::Face::Clip(clip.picture), "Clip saved", &name)
-            }),
+            None => self.badge(badge::Message::saved(
+                clip.picture,
+                &name,
+                clip.seconds,
+                clip.bytes,
+            )),
         }
         let folder = self.engine.clips_folder();
         if let Some(window) = &mut self.window {
@@ -1035,7 +1036,8 @@ fn snapshot_step(host: HWND) {
         }
         None => {
             let _ = unsafe { KillTimer(Some(host), SNAPSHOT_TIMER) };
-            snapshot::save_badges();
+            let folder = with_app(|app| app.engine.clips_folder()).unwrap_or_default();
+            snapshot::save_badges(&sample::clips(&folder));
             quit();
         }
     }
@@ -1084,6 +1086,7 @@ fn make_window(page: usize) -> Option<HWND> {
         mics: audio::microphones().unwrap_or_default(),
         speakers: audio::default_device(true).ok().map(|d| d.name),
     };
+    let (settings, found) = sample::shown(settings, found);
     let made = with_main_screen_scale(|| MainWindow::create(&settings, found));
     let Some(window) = made else {
         system::log("the main window could not be made");
@@ -1096,7 +1099,8 @@ fn make_window(page: usize) -> Option<HWND> {
             return;
         };
         let folder = app.engine.clips_folder();
-        window.refresh_clips(&folder, None);
+        let picked = sample::clips(&folder).into_iter().next().map(|c| c.path);
+        window.refresh_clips(&folder, picked.as_deref());
         window.refresh_keys(&app.engine.settings, &app.keys.own);
         window.select_page(page);
         app.window = Some(window);
@@ -1336,7 +1340,7 @@ unsafe fn on_notify(header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
     }
     // SAFETY: NM_CUSTOMDRAW from a slider carries an NMCUSTOMDRAW.
     let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-    Some(look::draw_slider(draw, unsafe { GetDpiForSystem() }))
+    Some(look::draw_slider(draw, sample::dpi()))
 }
 
 /// Shows a page picked in the side menu; This PC looks at the PC afresh.
@@ -1357,7 +1361,7 @@ fn sync_dirty(app: &mut App) {
     let chosen = window.read(&app.engine.settings);
     window.refresh_derived(&chosen);
     window.refresh_keys(&chosen, &app.keys.own);
-    window.set_dirty(chosen != app.engine.settings);
+    window.set_dirty(chosen != app.engine.settings && !sample::is_on());
 }
 
 fn apply_from_window() {

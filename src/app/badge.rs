@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
+use deskreplay::library::{length_text, size_text};
 use deskreplay::paint::{Area, Canvas};
 use deskreplay::picture::Picture;
 use deskreplay::win::detect;
@@ -20,7 +21,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
     MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow,
     HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, PostMessageW, RegisterClassExW,
@@ -33,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 
 use super::look::{self, Fonts, scale};
-use super::theme;
+use super::{sample, theme};
 
 /// Sizes in 96-dpi units.
 const WIDTH: i32 = 324;
@@ -81,6 +82,14 @@ impl Message {
             title: title.into(),
             text: text.into(),
             note: String::new(),
+        }
+    }
+
+    /// Tells of a saved clip, with its last picture if that is known.
+    pub fn saved(picture: Option<Picture>, name: &str, seconds: f64, bytes: u64) -> Self {
+        Self {
+            note: format!("{} · {}", length_text(seconds), size_text(bytes)),
+            ..Self::new(Face::Clip(picture), "Clip saved", name)
         }
     }
 
@@ -159,7 +168,7 @@ pub fn show(host: HWND, message: Message) {
 /// out of recordings, because Windows would leave it out of that picture too.
 pub fn show_off_screen(message: Message) -> Option<HWND> {
     close();
-    let dpi = unsafe { GetDpiForSystem() };
+    let dpi = sample::dpi();
     let place = (-32000, -32000);
     let window = make(&message, dpi, place, false)?;
     keep(Badge {
@@ -207,7 +216,7 @@ fn dpi_of(monitor: HMONITOR) -> u32 {
     let (mut x, mut y) = (0, 0);
     match unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) } {
         Ok(()) => x,
-        Err(_) => unsafe { GetDpiForSystem() },
+        Err(_) => sample::dpi(),
     }
 }
 

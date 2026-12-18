@@ -19,7 +19,7 @@ use windows::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
+use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -30,7 +30,9 @@ use super::look::{self, Fonts, Kind, scale};
 use super::scene::Rect;
 use super::tray::{self, Light};
 use super::ui::{self, Builder};
-use super::{Names, combo, snapshot, start_window_parts, startup, system, theme, use_window_com};
+use super::{
+    Names, combo, sample, snapshot, start_window_parts, startup, system, theme, use_window_com,
+};
 
 /// The work is done; its result waits in the sheet.
 const WM_DONE: u32 = WM_APP + 1;
@@ -186,7 +188,7 @@ impl Says {
                 words: format!(
                     "Your saved clips stay in {}. Your settings and the last minutes it is \
                      holding are deleted.",
-                    clips.display()
+                    sample::folder_text(clips)
                 ),
                 action: "Remove",
                 cancel: "Cancel",
@@ -221,7 +223,10 @@ impl Says {
     fn removed(clips: &Path) -> Self {
         Self {
             title: "DeskReplay is removed",
-            words: format!("Your saved clips are still in {}.", clips.display()),
+            words: format!(
+                "Your saved clips are still in {}.",
+                sample::folder_text(clips)
+            ),
             action: "Close",
             cancel: "",
             working: "",
@@ -336,7 +341,7 @@ fn open(job: Job, class: PCWSTR, off_screen: bool) -> Option<HWND> {
     // Asked here, because inside the next part Windows scales the sizes of other screens.
     let screens = detect::screens().unwrap_or_default();
     let hwnd = with_main_screen_scale(|| {
-        let dpi = unsafe { GetDpiForSystem() };
+        let dpi = sample::dpi();
         let (rows, free) = (if job == Job::Remove { 0 } else { ROWS }, free_area());
         let row_h = row_height(rows, (free.bottom - free.top) * 96 / dpi as i32);
         let hwnd = make_window(button_y(rows, row_h) + BUTTON_H + BOTTOM, class, dpi, free)?;
@@ -518,7 +523,7 @@ fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet
             "{} saves a clip. If Windows asks about a border, Yes hides its yellow frame.",
             settings.save_hotkey.text()
         ),
-        _ => format!("The app goes in {}", places.folder().display()),
+        _ => format!("The app goes in {}", sample::folder_text(places.folder())),
     };
     let mut sheet = Sheet {
         hwnd,
@@ -572,7 +577,7 @@ impl Sheet {
         };
         let s = answers.put_in(self.settings.clone());
         let notes = [
-            (FOLDER_ROW, clips_folder(&s).display().to_string()),
+            (FOLDER_ROW, sample::folder_text(&clips_folder(&s))),
             (RESOLUTION_ROW, resolution_note(asked.screen, &s)),
             (QUALITY_ROW, size_note(asked.screen, &s)),
         ];

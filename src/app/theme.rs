@@ -17,6 +17,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::core::{BOOL, w};
 
+use super::sample;
+
 const WHITE: Rgb = Rgb(255, 255, 255);
 const BLACK: Rgb = Rgb(0, 0, 0);
 
@@ -299,7 +301,12 @@ fn from_windows() -> Theme {
         Some("dark") => true,
         _ => apps_use_dark(),
     };
-    Theme::new(dark, accent_from_windows().unwrap_or(Accent::BLUE))
+    let accent = if sample::is_on() {
+        None
+    } else {
+        accent_from_windows()
+    };
+    Theme::new(dark, accent.unwrap_or(Accent::BLUE))
 }
 
 const PERSONALIZE: windows::core::PCWSTR =

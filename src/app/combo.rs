@@ -18,7 +18,6 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, GetMonitorInfoW, HDC, InvalidateRect, MONITOR_DEFAULTTONULL, MONITORINFO,
     MonitorFromWindow, PAINTSTRUCT,
 };
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, VK_DOWN, VK_END, VK_ESCAPE, VK_F4, VK_HOME, VK_RETURN,
     VK_SPACE, VK_TAB, VK_UP,
@@ -33,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use super::look::{self, Fonts, scale};
-use super::theme;
+use super::{sample, theme};
 
 /// Each choice's height in the list, and the list's padding, in 96-dpi units.
 const ITEM_H: i32 = 36;
@@ -278,7 +277,7 @@ fn open(combo: HWND) {
     }
     let shown = items.len().min(MOST_SHOWN);
     let first = shown_from(selected, 0, shown);
-    let fonts = Fonts::new(unsafe { GetDpiForSystem() });
+    let fonts = Fonts::new(sample::dpi());
     let place = placed(combo, widest(&items, &fonts), shown, selected - first);
     let Some(window) = make_popup(combo, place) else {
         return;
@@ -304,7 +303,7 @@ fn open(combo: HWND) {
 /// Where the list goes on the screen: room for words `text_w` pixels wide, `shown` rows, the
 /// choice made `row` rows down.
 fn placed(combo: HWND, text_w: i32, shown: usize, row: usize) -> RECT {
-    let dpi = unsafe { GetDpiForSystem() };
+    let dpi = sample::dpi();
     let px = |v: i32| scale(v, dpi);
     let mut button = RECT::default();
     let _ = unsafe { GetWindowRect(combo, &mut button) };
@@ -376,7 +375,7 @@ fn work_area(hwnd: HWND) -> Option<RECT> {
 
 /// The choice at a point in the list's window, if any.
 fn item_at(window: HWND, point: POINT) -> Option<usize> {
-    let dpi = unsafe { GetDpiForSystem() };
+    let dpi = sample::dpi();
     let mut client = RECT::default();
     let _ = unsafe { GetClientRect(window, &mut client) };
     let inside = point.x >= 0 && point.x < client.right && point.y >= 0 && point.y < client.bottom;
@@ -492,7 +491,7 @@ fn paint(hwnd: HWND) {
                 hot: popup.hot,
                 first: popup.first,
                 shown: popup.shown,
-                dpi: unsafe { GetDpiForSystem() },
+                dpi: sample::dpi(),
                 width: client.right,
             };
             look::off_screen(

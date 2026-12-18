@@ -12,7 +12,7 @@ use deskreplay::settings::{
 use deskreplay::win::audio::Device;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::HBRUSH;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
+use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -25,7 +25,7 @@ use super::scene::{
     PAD, Page, ROW_H, Row, SIDE_W, SIDE_X, TOP, Tone, W, WIDTH, X,
 };
 use super::ui::{self, Builder, plain_name};
-use super::{combo, shortcut, theme, when};
+use super::{combo, sample, shortcut, theme, when};
 
 pub const WM_REPORT: u32 = WM_APP + 10;
 
@@ -508,7 +508,7 @@ fn create_saving(b: &Builder) -> (Saving, Page, Vec<HWND>) {
             ("Clips folder", ""),
             (
                 "Name clips after the app in front",
-                "Such as \u{201C}VALORANT 2026-12-18 21-04-11\u{201D}.",
+                "Such as \u{201C}Night Race 2026-12-18 21-04-11\u{201D}.",
             ),
             (
                 "A folder for each game",
@@ -619,7 +619,7 @@ fn has_two_chips(screens: &[Screen], chips: &[Chip]) -> bool {
 
 impl MainWindow {
     pub fn create(settings: &Settings, found: Choices) -> Option<Self> {
-        let dpi = unsafe { GetDpiForSystem() };
+        let dpi = sample::dpi();
         let hwnd = make_window(dpi)?;
         let fonts = Fonts::new(dpi);
         let b = Builder {
@@ -918,7 +918,7 @@ impl MainWindow {
             .clips_folder
             .clone()
             .unwrap_or_else(super::system::default_clips_folder);
-        scene::set_row(FOLDER_ROW, Some(&folder.display().to_string()), None);
+        scene::set_row(FOLDER_ROW, Some(&sample::folder_text(&folder)), None);
     }
 
     /// Under each hotkey, what it does or why it does not work, and under them all what to do
@@ -933,7 +933,7 @@ impl MainWindow {
         let notes = [save.as_str(), PAUSE_KEY_NOTE, MUTE_KEY_NOTE];
         let mut advice = None;
         for (i, (key, note)) in keys.into_iter().zip(notes).enumerate() {
-            let has_it = own.contains(&key) || shortcut::is_free(key);
+            let has_it = own.contains(&key) || shortcut::is_free(key) || sample::is_on();
             let trouble = shortcut::trouble(key, &keys[..i], has_it, nvidia);
             match trouble {
                 Some(t) => scene::warn_row(KEY_ROWS[i], &shortcut::note(key, t), true),
