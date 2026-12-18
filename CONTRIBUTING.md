@@ -5,6 +5,9 @@ reports of how it runs on your PC, above all with AMD graphics.
 
 ## Before you start
 
+- **Want to write code?** Pick an
+  [open issue](https://github.com/Rover1218/DeskReplay/issues) and say there that you are
+  working on it. If yours isn't there, open one first.
 - **Found a bug?** [Open an issue](https://github.com/Rover1218/DeskReplay/issues/new/choose)
   with what you did, what happened, and your DeskReplay and Windows versions.
 - **Want to change something big?** Open an issue before you write the code, so we
@@ -70,7 +73,17 @@ Pillow and NumPy, and the film needs FFmpeg.
 
 ## Making a change
 
-- Keep each pull request to one fix or one feature.
+1. Fork the repository and make a branch for the issue.
+2. Solve that one issue, with a test that failed before.
+3. Open a pull request into `main`. GitHub puts the template in the description: fill in
+   every part, and write `Fixes #` with the number of the issue, so it closes by itself.
+4. Wait for the two checks, **Uses the PR template** and **No AI co-authors**. They must be
+   green before it can be merged. If one is red, its log says what to change.
+5. Answer what comes up in the review. The maintainer merges it when all is well.
+
+What a pull request needs:
+
+- Keep each one to one fix or one feature, not several issues together.
 - `cargo test` must pass, `cargo clippy --all-targets -- -D warnings` must say
   nothing, and the code is formatted with `cargo fmt`.
 - Add tests for what you change: work out decisions and positions in plain

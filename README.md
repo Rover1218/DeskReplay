@@ -6,10 +6,13 @@
 
 **Instant replay for Windows. One hotkey saves the last minutes of your game or desktop.**
 
+[![Latest release](https://img.shields.io/github/v/release/Rover1218/DeskReplay?label=release&color=2f6fde)](https://github.com/Rover1218/DeskReplay/releases/latest)
 [![MIT licence](https://img.shields.io/badge/licence-MIT-2f6fde)](LICENSE)
 ![Windows 11](https://img.shields.io/badge/Windows-11-2f6fde)
 
-### Free and open source. Version 1.0.0 comes to the Microsoft Store first, then here.
+### [Download DeskReplay-Setup.exe](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-Setup.exe)
+
+Free and open source. Also on its way to the Microsoft Store.
 
 <img src="docs/pictures/film.webp" alt="A race is won, the hotkey is pressed, and a small badge at the top right says the clip is saved. DeskReplay's window lists it. The same then works on the desktop." width="900">
 
@@ -28,32 +31,31 @@ whatever is on the screen.
 - **Out of the way.** Nothing is put into your games. The replay waits on your
   disk, not in RAM, and saving it takes a moment because nothing is encoded twice.
 
-**Contents:** [Getting it](#getting-it) · [Saving a clip](#saving-a-clip) ·
+**Contents:** [Install](#install) · [Saving a clip](#saving-a-clip) ·
 [Settings](#settings) · [Laptops with two graphics chips](#laptops-with-two-graphics-chips) ·
 [How much it uses](#how-much-it-uses) · [Updates](#updates) ·
 [Uninstall](#uninstall) · [Your data](#your-data) · [Questions](#questions) ·
-[Build it yourself](#build-it-yourself) ·
-[Contributing](#contributing) · [Licence](#licence)
+[Build it yourself](#build-it-yourself) · [Contributing](#contributing) ·
+[Licence](#licence)
 
-## Getting it
+## Install
 
 <img src="docs/pictures/setup.png" alt="The setup, asking where to save clips, the resolution, frame rate, quality, microphone and whether to start with Windows" width="460" align="right">
 
-Version 1.0.0 is finished, and there will be two ways to get it, both free:
+1. [Download DeskReplay-Setup.exe](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-Setup.exe)
+   and open it.
+2. Windows may say "Windows protected your PC", because the file isn't signed
+   with a paid certificate. Click **More info**, then **Run anyway**.
+3. Choose where clips go and how they should look, and click **Install**.
 
-1. **Microsoft Store.** This comes first. The link will be here as soon as the
-   page is live.
-2. **A setup file from GitHub.** It follows after that, under
-   [Releases](https://github.com/Rover1218/DeskReplay/releases).
+That is all: it records from now on, and starts with Windows unless you switch
+that off. It needs no administrator rights and nothing else on the PC.
 
-You can also [build it yourself](#build-it-yourself) today. To hear about the first
-release, click **Watch**, **Custom**, **Releases** at the top of this page.
+The Microsoft Store will have DeskReplay too, also free. Microsoft is checking it, and
+the link comes here once it is live.
 
-At the first start DeskReplay asks where clips go and how they should look. It needs
-no administrator rights and nothing else on the PC.
-
-It needs **Windows 11** (64-bit, Intel or AMD processor) and a graphics chip that can
-make H.264 video, as nearly every PC with Windows 11 has.
+DeskReplay needs **Windows 11** (64-bit, Intel or AMD processor) and a graphics
+chip that can make H.264 video, as nearly every PC with Windows 11 has.
 
 <br clear="right">
 
@@ -212,8 +214,20 @@ is the setup. How it works inside, and why, is in
 
 ## Contributing
 
-Bug reports, ideas and code are welcome. Keep a pull request to one fix or one
-feature, and see [CONTRIBUTING.md](CONTRIBUTING.md) first.
+Want to help? Thank you! Here is how it works:
+
+1. Pick an [open issue](https://github.com/Rover1218/DeskReplay/issues), or
+   [open one](https://github.com/Rover1218/DeskReplay/issues/new/choose) first if yours
+   isn't there. New ones come in as people try DeskReplay on their PCs.
+2. Say in the issue that you are working on it, so nobody does it twice.
+3. Solve it, and open a pull request that names it (`Fixes #123`). **Keep it small: one
+   fix or one feature per pull request.**
+4. Fill in the pull request template, and follow [CONTRIBUTING.md](CONTRIBUTING.md). Two
+   checks look at the template and the commit messages; after that it is read, tried and
+   merged if all is well.
+
+No code to give? Telling how DeskReplay runs on your PC helps as well, above all with AMD
+graphics.
 
 ## Licence
 
