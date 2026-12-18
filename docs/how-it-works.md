@@ -134,6 +134,10 @@ On one laptop: Core i5-12450H, Intel UHD Graphics, GeForce RTX 3060 Laptop, 16 G
 
 \* Made-up pictures, because the screen is 1080p; they need some RAM of their own.
 
+- The video engine was measured with the chip otherwise idle, when it runs slowly. With a
+  load that brought NVIDIA to 1980 MHz, as a game does, the final program's "Video Encode"
+  was 3% at 720p 30 FPS, 6% at 1080p 30 FPS and 11% at 1080p 60 FPS. Its share of "3D",
+  which games draw with, was 1–2% on the idle chip and under 1% with the load.
 - RAM is what is really in RAM, soon after a start. Windows takes back what lies unused:
   one copy on Intel at 720p 30 FPS stood at 49 MB after ten minutes. The *private*
   memory that some tools show is higher, 112–133 MB on NVIDIA and 190–199 MB on Intel at

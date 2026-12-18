@@ -157,6 +157,14 @@ share it.
 overlay uses Alt+F10, for example. The Hotkeys page says so. Pick other keys, or
 change them in the other program.
 
+**Task Manager says DeskReplay uses 10% or more of my graphics chip.** That is the
+chip's video encoder ("Video Encode" on the Performance page), a part of its own that
+games don't draw with. Of the part that draws, "3D", DeskReplay used 2% or less. On the
+laptop above, with the NVIDIA chip at work as in a game, the encoder was 11% busy at
+1080p 60 FPS, 6% at 1080p 30 FPS and 3% at 720p 30 FPS. While the chip has little to do
+it runs slower, so the same work shows as more. A lower frame rate or resolution on the
+Video page brings it down.
+
 **Is it safe with anti-cheat?** DeskReplay doesn't touch games: it puts nothing
 into them, doesn't read their memory and doesn't hook them. It uses Windows' own
 screen capture. No one but the game's maker can promise more than that.
