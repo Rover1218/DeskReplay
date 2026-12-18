@@ -33,10 +33,19 @@ try {
         if (git tag --list "v$Version") { throw "v$Version is there already" }
         Step 'GitHub' { & $Gh auth status }
     }
-    # Only the package's own version, the first in the file.
-    $toml = [IO.File]::ReadAllText("$root\Cargo.toml")
-    $new = ([regex]'(?m)^version = "[^"]*"').Replace($toml, "version = `"$Version`"", 1)
-    if ($new -ne $toml) { [IO.File]::WriteAllText("$root\Cargo.toml", $new) }
+    # Only the package's own version: the first in Cargo.toml, and the one after its name in
+    # Cargo.lock, which has to agree.
+    $places = @{
+        'Cargo.toml' = '(?m)^version = "[^"]*"'
+        'Cargo.lock' = '(?<=name = "deskreplay"\r?\n)version = "[^"]*"'
+    }
+    foreach ($file in $places.Keys) {
+        $path = Join-Path $root $file
+        $old = [IO.File]::ReadAllText($path)
+        $new = ([regex]$places[$file]).Replace($old, "version = `"$Version`"", 1)
+        if ($new -ne $old) { [IO.File]::WriteAllText($path, $new) }
+        if (-not $new.Contains("version = `"$Version`"")) { throw "No version to raise in $file" }
+    }
 
     # Tests and builds too.
     & (Join-Path $PSScriptRoot 'store.ps1')
