@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in DeskReplay doesn't work as it should.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please check the [open issues](https://github.com/Rover1218/DeskReplay/issues) first, in case it's there already.
+        Before you add pictures, clips or the log, make sure nothing personal is in them (names, files, messages).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you see, and what did you expect to see instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be seen again?
+      description: The steps, one per line. If it happens in a game, say which one, and whether it runs in full screen or borderless.
+      placeholder: |
+        1. Open ...
+        2. Press ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DeskReplay version
+      description: The About page shows it.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How is DeskReplay installed?
+      options:
+        - Setup from GitHub
+        - Microsoft Store
+        - Built from the code
+    validations:
+      required: true
+  - type: input
+    id: chips
+    attributes:
+      label: Graphics chips
+      description: The This PC page lists them.
+      placeholder: "Intel UHD Graphics and NVIDIA GeForce RTX 3060 Laptop GPU"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: Press Win+R, type winver and press Enter.
+      placeholder: "Windows 11 24H2, build 26100"
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else?
+      description: Your Video settings, the end of the log (%LOCALAPPDATA%\DeskReplay\log.txt), or anything that helps.
