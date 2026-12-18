@@ -16,7 +16,8 @@ PC sound (+ microphone) -> one clock, mixed     -> AAC encoder   --+      on the
   which is small, passes through RAM on its way to the disk.
 - Saving a clip never encodes again. The packets on the disk are copied into an MP4.
 - Nothing is put into games or other programs, and protected video stays black.
-- It never goes online.
+- It goes online only for its own updates, in a process of their own, and the Store's
+  copy not even for that.
 - Recording never stops without a word: the icon and a badge say so.
 
 ## Recording
@@ -101,6 +102,25 @@ The Microsoft Store's copy is the same file in an MSIX package (`package/store`,
 startup task in place of a registry entry, and asking Windows once to leave out the
 yellow frame around a recorded screen.
 
+## Updates
+
+Half a minute after the start and then every hour, unless a program fills the screen, the
+copy from GitHub starts itself once more with `--look-for-update`. That helper fetches
+`update.json` from the newest release and, if it speaks of a higher version, the setup;
+it leaves both in `update` next to the settings and ends. So Windows' network parts never
+load in the process that records, and cost it no RAM.
+
+`update.json` holds the version, the size and SHA-256 of the setup, and a signature over
+the three (ECDSA P-256). The public half of the key is in `res/update-key.txt` and so in
+the program; the private half is nowhere near GitHub. The rules are in `update.rs`,
+without any network, and the rest is in `app/update.rs`. The app checks the signature and
+the file itself, again when the person clicks **Update**, and keeps the file from being
+changed while it starts. From there it is an ordinary `--silent` setup. The next start
+says how it went and tidies up.
+
+`scripts/release.ps1` makes a release: it builds once, for the Store's package and the
+setup alike, signs the offer, and puts both files on GitHub at the same time.
+
 ## Where things are
 
 | Files | What they do |
@@ -111,7 +131,7 @@ yellow frame around a recorded screen.
 | `src/bin/capture_test.rs` | Records and measures RAM, processor use and timing |
 | `src/bin/` (others) | Small tools: what is found on a PC, what each start-up step costs in RAM, a made-up game load |
 | `tests/` | Buffer and clips from end to end, with made-up packets |
-| `scripts/` | The pictures, the film, the Store's package and logos, the licence notices |
+| `scripts/` | Releases and their signature, the pictures, the film, the Store's package and logos, the licence notices |
 
 ## Measured
 
@@ -154,7 +174,7 @@ sound are in a flash-and-beep test.
 
 ## Not there yet
 
-- Updates by itself, and a signed setup file.
+- A setup file signed with a certificate, so that Windows doesn't warn about it.
 - A helper that starts DeskReplay again after a crash; now the next start reports it.
 - Saving what was left in the buffer after a crash.
 - HDR, HEVC and AV1, more than one screen, separate sound tracks.

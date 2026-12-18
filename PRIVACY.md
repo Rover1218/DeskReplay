@@ -5,8 +5,11 @@ This page says it in plain words.
 
 ## In short
 
-- Everything stays on your PC. DeskReplay never connects to the internet: there
-  is no account, no tracking, no ads and no look for updates.
+- What DeskReplay records stays on your PC, and nothing about you is sent anywhere:
+  there is no account, no tracking and no ads.
+- It goes online for one thing only: the copy from GitHub looks there for a newer
+  version of itself. You can switch that off. The copy from the Microsoft Store
+  never goes online.
 - It keeps only the last minutes, 2 at first and at most 20, on your disk. Older
   parts are deleted all the time, and the rest when you quit.
 - Only what you save becomes a clip. Nobody gets it unless you give it to them.
@@ -25,10 +28,22 @@ This page says it in plain words.
 | Your choices in the settings | so they stay | until you remove DeskReplay |
 | A log of starts, stops and faults. It can name a clip that had a problem, but has no window titles and nothing from your screen | to find out what went wrong | at most two files of about 1 MB |
 
-The replay is in `%LOCALAPPDATA%\DeskReplay\buffer`, and the settings and log are
-in the folder above it. The copy from the Microsoft Store keeps them in its own
+The replay is in `%LOCALAPPDATA%\DeskReplay\buffer`, a newer version waits in
+`update` next to it, and the settings and log are in the folder above them. The copy from the Microsoft Store keeps them in its own
 folder, which Windows deletes with the app. If the PC loses power or DeskReplay
 crashes, what was left of the replay is deleted at the next start.
+
+## What goes online
+
+Once an hour, the copy from GitHub fetches a small file from this project's
+[releases](https://github.com/Rover1218/DeskReplay/releases), and the new setup if
+there is one. It sends nothing but that request. As with every visit to a website,
+GitHub sees your IP address, and it sees that DeskReplay is asking; what GitHub does
+with that is in [its privacy statement](https://docs.github.com/site-policy/privacy-policies/github-general-privacy-statement).
+This project gets nothing from it but how often a file was downloaded in all.
+
+To stop it, switch off **Look for updates** on the About page. Everything else works
+the same.
 
 ## Keep in mind
 
@@ -43,9 +58,10 @@ crashes, what was left of the replay is deleted at the next start.
 
 - **Pause** recording at any time with Ctrl+Shift+F9 or from the icon next to the clock.
 - **Delete** clips on the Home page; they go to the Recycle Bin.
-- **Switch off** the PC's sound and the microphone on the Sound page.
-- **Remove** DeskReplay in Windows Settings, Apps. The settings, the log and the
-  replay go with it; your saved clips stay.
+- **Switch off** the PC's sound and the microphone on the Sound page, and the look
+  for updates on the About page.
+- **Remove** DeskReplay in Windows Settings, Apps. Everything in the table above goes
+  with it but your saved clips.
 
 ## The Microsoft Store and GitHub
 

@@ -24,7 +24,8 @@ whatever is on the screen.
 - **Light.** One file of under 3 MB. About 50 MB of RAM and under 1% of the
   processor while recording 1080p at 60 FPS on an NVIDIA chip;
   [more numbers below](#how-much-it-uses).
-- **Private.** No account and no tracking. DeskReplay never goes online.
+- **Private.** No account and no tracking. Your recordings stay on your PC; all
+  DeskReplay fetches from the internet is a newer version of itself.
 - **Out of the way.** Nothing is put into your games. The replay waits on your
   disk, not in RAM, and saving it takes a moment because nothing is encoded twice.
 
@@ -126,10 +127,14 @@ on yours.
 
 ## Updates
 
-DeskReplay never goes online, so it doesn't look for updates either. To update,
-[download the newest setup](https://github.com/Rover1218/DeskReplay/releases/latest)
-and open it: your settings and clips stay. To hear about new versions, click
-**Watch**, **Custom**, **Releases** at the top of this page.
+Every hour DeskReplay looks on GitHub for a newer version and fetches it, but not
+while a game fills the screen. Then **Update to …** shows in its window and in the
+menu of its icon. Click it, and a few seconds later the new version is recording.
+Your settings and clips stay, and nothing is installed without that click.
+
+Every update is signed with this project's own key, and DeskReplay refuses anything
+else. You can switch the looking off on the **About** page, or look right away. The
+copy from the Microsoft Store doesn't look: the Store updates it.
 
 ## Uninstall
 
@@ -138,7 +143,8 @@ and the replay go with it. Your saved clips stay where they are.
 
 ## Your data
 
-Everything stays on your PC. The whole [privacy page](PRIVACY.md) is short.
+Nothing about you, your PC or your clips is sent anywhere. The whole
+[privacy page](PRIVACY.md) is short.
 
 | What | Where |
 |---|---|
@@ -146,6 +152,7 @@ Everything stays on your PC. The whole [privacy page](PRIVACY.md) is short.
 | The replay: only the last minutes, deleted when DeskReplay quits | `%LOCALAPPDATA%\DeskReplay\buffer` |
 | Settings | `%LOCALAPPDATA%\DeskReplay\settings.json` |
 | A short log for finding faults, without window titles | `%LOCALAPPDATA%\DeskReplay\log.txt` |
+| A newer version, until you install it | `%LOCALAPPDATA%\DeskReplay\update` |
 
 Remember that it records your whole screen, also messages and passwords you can
 see there. Pause it when you don't want that, and look at a clip before you
@@ -182,8 +189,8 @@ is saved either way.
 
 **Something is wrong.**
 [Open an issue](https://github.com/Rover1218/DeskReplay/issues) and say what you
-did, what happened, and your DeskReplay and Windows versions. The **This PC**
-page shows DeskReplay's version, at the bottom, and the graphics chips it found.
+did, what happened, and your DeskReplay and Windows versions. The **About** page
+shows DeskReplay's version, and **This PC** the graphics chips it found.
 
 ## Build it yourself
 

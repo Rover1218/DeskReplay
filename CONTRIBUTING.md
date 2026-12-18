@@ -15,7 +15,7 @@ Some things DeskReplay won't do, so please don't spend time on them:
 
 - put anything into games or hook them (anti-cheat may react);
 - get around protected video;
-- go online;
+- go online for anything but its own updates;
 - hold raw video in RAM, or encode a clip a second time to save it;
 - bring along a browser, FFmpeg or another large runtime.
 
@@ -47,6 +47,18 @@ $env:DESKREPLAY_HOME = "Try"
 A name alone is a folder in `%LOCALAPPDATA%\DeskReplay`; a full path works too.
 `DESKREPLAY_THEME` can be `light` or `dark`. With `--snapshot some\folder` the app
 saves a picture of each page of its window and closes.
+
+### Trying updates
+
+A test copy never looks for updates, unless it is built with an address of its own:
+
+```powershell
+$env:DESKREPLAY_FEED = "http://127.0.0.1:8765/"
+```
+
+Put an `update.json` and a `DeskReplay-Setup.exe` of a higher version there. The offer
+must be signed: `scripts\make-keys.ps1` makes a key, and `scripts\sign-update.ps1`
+writes the offer. Your own key replaces `res\update-key.txt`; don't commit that.
 
 ### The pictures
 

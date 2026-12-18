@@ -38,7 +38,7 @@ It is an app, not a game. Answer truthfully; these are the facts:
 - no violence, sex, drugs, gambling or bad language
 - no chat or sharing between users, no purchases
 - it doesn't find out or share where the user is
-- it never connects to the internet
+- it never connects to the internet (the Store updates it)
 
 ## Packages
 
@@ -66,7 +66,7 @@ LIGHT
 The replay waits on your disk, not in RAM, and your graphics chip makes the video. Saving a clip takes a moment, because nothing is encoded twice. On laptops with two graphics chips, DeskReplay uses the built-in one on the desktop and the fast one while a game runs.
 
 PRIVATE
-No account, no ads, no tracking. DeskReplay never connects to the internet: your replay and your clips stay on your PC. Only the last minutes are kept, and they are deleted when you quit. The microphone is off until you switch it on. Ctrl+Shift+F9 pauses recording at any time.
+No account, no ads, no tracking. DeskReplay sends nothing anywhere: your replay and your clips stay on your PC. Only the last minutes are kept, and they are deleted when you quit. The microphone is off until you switch it on. Ctrl+Shift+F9 pauses recording at any time.
 
 GOOD TO KNOW
 • For Windows 11, with a graphics chip that can make H.264 video
@@ -101,7 +101,7 @@ A folder for each game
 Up to your screen's own resolution, at 30 or 60 FPS
 Picks the right chip on laptops with two graphics chips
 The replay waits on the disk, not in RAM
-No account, and it never goes online
+No account, and nothing leaves your PC
 ```
 
 ### Screenshots (Desktop)
@@ -156,7 +156,7 @@ Saving a clip: wait some seconds, press Ctrl+Shift+F10 or click "Save last 2 min
 
 Yellow frame: the app declares graphicsCaptureWithoutBorder and asks for it once through Windows' own dialog. If it is refused, recording works the same and Windows shows its frame. It can be changed in Windows Settings, Privacy & security, Screenshot borders.
 
-The user always knows about the recording: they start it in the first window, the icon in the notification area shows a red dot while recording and grey while paused, and Home says what is recorded. Ctrl+Shift+F9, the icon's menu and Home pause it. Nothing is sent anywhere; the app has no network code.
+The user always knows about the recording: they start it in the first window, the icon in the notification area shows a red dot while recording and grey while paused, and Home says what is recorded. Ctrl+Shift+F9, the icon's menu and Home pause it. Nothing is sent anywhere, and this copy never goes online.
 
 Microphone: off until the user switches it on.
 
@@ -164,13 +164,13 @@ Graphics chip: recording needs a hardware H.264 encoder. On a virtual machine wi
 
 Starting with Windows: uses the startupTask in the manifest, which is off until the user clicks "Start recording" with that switch on. It can be switched off in the app under Saving, and in Windows Settings, Apps, Startup.
 
-Files: the settings, a short log and the replay are in the package's own local folder and go away with the app. Clips are the user's own files and stay. Updates come only from the Store.
+Files: the settings, a short log and the replay are in the package's own local folder and go away with the app. Clips are the user's own files and stay. Updates come only from the Store: the program can look for updates on GitHub, but only in the copy people install from there. It knows from its package that it came from the Store, and then that code never runs and the app shows no update controls.
 ```
 
 ### Restricted capabilities: runFullTrust
 
 ```text
-DeskReplay is a Win32 desktop app written in Rust and packaged as MSIX, so it needs full trust to run at all. It uses it to record the screen the user chose and the PC's sound with Windows' own capture and Media Foundation encoders, for global hotkeys, for its icon in the notification area and the small badge, to see which program is in front so that a clip gets the right name and folder, and to write clips to the folder the user picks. It never asks for administrator rights, puts nothing into other programs and has no network code.
+DeskReplay is a Win32 desktop app written in Rust and packaged as MSIX, so it needs full trust to run at all. It uses it to record the screen the user chose and the PC's sound with Windows' own capture and Media Foundation encoders, for global hotkeys, for its icon in the notification area and the small badge, to see which program is in front so that a clip gets the right name and folder, and to write clips to the folder the user picks. It never asks for administrator rights and puts nothing into other programs.
 ```
 
 ## Afterwards
@@ -178,5 +178,5 @@ DeskReplay is a Win32 desktop app written in Rust and packaged as MSIX, so it ne
 Click **Submit for certification**. Microsoft answers by mail, as a rule within a few
 days. When the page is live, its link can go into the README.
 
-For a new version, change `version` in `Cargo.toml`, run `scripts\store.ps1` and upload
-the new package in an update of the submission.
+For a new version, run `scripts\release.ps1 -Version 1.0.1` and upload the new package in
+an update of the submission.

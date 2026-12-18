@@ -3,8 +3,8 @@
 ## Supported versions
 
 Only the latest version of DeskReplay gets fixes, on GitHub and in the Microsoft
-Store. The copy from GitHub doesn't update itself, so please check that a problem
-is still there in the
+Store. The copy from GitHub looks for updates every hour and installs one when you
+click; the Store updates its own. Please check that a problem is still there in the
 [latest release](https://github.com/Rover1218/DeskReplay/releases/latest).
 
 ## Reporting a problem
@@ -26,8 +26,14 @@ public, with credit to you if you'd like.
 
 ## Good to know
 
-- DeskReplay never goes online, never asks for administrator rights, and puts
-  nothing into other programs.
+- DeskReplay never asks for administrator rights, and puts nothing into other
+  programs.
+- All it fetches from the internet is updates, over HTTPS from this project's
+  releases. Each is signed (ECDSA P-256) with a key that isn't on GitHub, and its
+  version, size and SHA-256 are part of what is signed. DeskReplay checks that when
+  it fetches an update and again before it starts one, and never takes a version
+  that isn't newer than the one running. The rules are in
+  [src/update.rs](src/update.rs).
 - The setup file isn't signed with a certificate. Get it only from this project's
   [releases](https://github.com/Rover1218/DeskReplay/releases); each release
   gives the file's SHA-256, which `Get-FileHash DeskReplay-Setup.exe` shows too.
