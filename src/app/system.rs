@@ -18,7 +18,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{GUID, HSTRING, PCWSTR, w};
 
-use super::store;
+use super::{portable, store};
 
 const LOG_LIMIT: u64 = 1024 * 1024;
 
@@ -34,13 +34,15 @@ pub fn app_dir() -> PathBuf {
     test_home().unwrap_or_else(usual_dir)
 }
 
-/// `%LOCALAPPDATA%\DeskReplay`, or the Store copy's own folder.
+/// `%LOCALAPPDATA%\DeskReplay`, or the own folder of the Store's or a portable copy.
 fn usual_dir() -> PathBuf {
     // Tests never write into the folder of the copy that somebody uses on this PC.
     if cfg!(test) {
         return std::env::temp_dir().join("deskreplay-tests");
     }
-    store::folder().unwrap_or_else(|| local_data().join("DeskReplay"))
+    store::folder()
+        .or_else(portable::folder)
+        .unwrap_or_else(|| local_data().join("DeskReplay"))
 }
 
 /// `%LOCALAPPDATA%`: where programs keep things for this person on this PC.

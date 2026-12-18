@@ -12,6 +12,8 @@
 
 ### [Download DeskReplay-Setup.exe](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-Setup.exe)
 
+Rather not install anything? Take [the portable zip](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-portable-x64.zip).
+
 Free and open source. Also on its way to the Microsoft Store.
 
 <img src="docs/pictures/film.webp" alt="A race is won, the hotkey is pressed, and a small badge at the top right says the clip is saved. DeskReplay's window lists it. The same then works on the desktop." width="900">
@@ -58,6 +60,21 @@ DeskReplay needs **Windows 11** (64-bit, Intel or AMD processor) and a graphics
 chip that can make H.264 video, as nearly every PC with Windows 11 has.
 
 <br clear="right">
+
+### Portable copy
+
+[DeskReplay-portable-x64.zip](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-portable-x64.zip)
+is the same app without a setup. Unzip it to any folder you can write to, such as one
+on a USB stick, and open `DeskReplay.exe` in it. Don't start it from inside the zip.
+
+- Its settings, its log and the replay stay in a `data` folder beside the program. Clips
+  go to `Videos\DeskReplay` unless you choose another folder.
+- It starts with Windows only if you switch that on.
+- It updates itself like the installed one, and stays where it is.
+- One DeskReplay runs at a time: quit an installed one before you open this.
+
+The replay is written to `data` all the time, so a fast disk is a better place than a
+slow USB stick.
 
 ## Saving a clip
 
@@ -135,7 +152,8 @@ on yours.
 Every hour DeskReplay looks on GitHub for a newer version and fetches it, but not
 while a game fills the screen. Then **Update to …** shows in its window and in the
 menu of its icon. Click it, and a few seconds later the new version is recording.
-Your settings and clips stay, and nothing is installed without that click.
+Your settings and clips stay, and nothing is installed without that click. A portable
+copy is renewed right in its folder.
 
 Every update is signed with this project's own key, and DeskReplay refuses anything
 else. You can switch the looking off on the **About** page, or look right away. The
@@ -145,6 +163,9 @@ copy from the Microsoft Store doesn't look: the Store updates it.
 
 **Windows Settings, Apps, Installed apps, DeskReplay, Uninstall.** The settings
 and the replay go with it. Your saved clips stay where they are.
+
+A portable copy: switch off **Start with Windows** if you had it on, quit DeskReplay
+from its icon, and delete its folder.
 
 ## Your data
 
@@ -158,6 +179,8 @@ Nothing about you, your PC or your clips is sent anywhere. The whole
 | Settings | `%LOCALAPPDATA%\DeskReplay\settings.json` |
 | A short log for finding faults, without window titles | `%LOCALAPPDATA%\DeskReplay\log.txt` |
 | A newer version, until you install it | `%LOCALAPPDATA%\DeskReplay\update` |
+
+A portable copy has its `data` folder in place of `%LOCALAPPDATA%\DeskReplay`.
 
 Remember that it records your whole screen, also messages and passwords you can
 see there. Pause it when you don't want that, and look at a clip before you
@@ -209,7 +232,7 @@ cargo build --release
 ```
 
 `target\release\deskreplay.exe` is the app. Renamed to `DeskReplay-Setup.exe` it
-is the setup. How it works inside, and why, is in
+is the setup, and with a file called `portable.txt` beside it, a portable copy. How it works inside, and why, is in
 [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Contributing

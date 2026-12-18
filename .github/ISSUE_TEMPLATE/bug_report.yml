@@ -39,6 +39,7 @@ body:
       label: How is DeskReplay installed?
       options:
         - Setup from GitHub
+        - Portable zip from GitHub
         - Microsoft Store
         - Built from the code
     validations:
@@ -63,4 +64,4 @@ body:
     id: more
     attributes:
       label: Anything else?
-      description: Your Video settings, the end of the log (%LOCALAPPDATA%\DeskReplay\log.txt), or anything that helps.
+      description: Your Video settings, the end of the log (%LOCALAPPDATA%\DeskReplay\log.txt, or data\log.txt in a portable copy), or anything that helps.

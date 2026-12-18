@@ -25,7 +25,7 @@ use super::scene::{
     PAD, Page, ROW_H, Row, SIDE_W, SIDE_X, TOP, Tone, UPDATE, W, WIDTH, X,
 };
 use super::ui::{self, Builder, plain_name};
-use super::{combo, sample, shortcut, store, theme, update, when};
+use super::{combo, portable, sample, shortcut, store, theme, update, when};
 
 pub const WM_REPORT: u32 = WM_APP + 10;
 
@@ -616,7 +616,11 @@ fn create_pc(b: &Builder) -> (Page, Vec<HWND>) {
 fn create_about(b: &Builder, from_store: bool) -> (Option<Updating>, Page, Vec<HWND>) {
     let source = env!("CARGO_PKG_REPOSITORY").trim_start_matches("https://");
     let licence = format!("Open source, MIT licence  ·  {source}");
-    let version = concat!("DeskReplay ", env!("CARGO_PKG_VERSION"));
+    let version = if portable::is_portable() {
+        concat!("DeskReplay ", env!("CARGO_PKG_VERSION"), ", portable")
+    } else {
+        concat!("DeskReplay ", env!("CARGO_PKG_VERSION"))
+    };
     let mut stack = Stack::new();
     stack.card(None, &[(version, &licence)]);
     if from_store {

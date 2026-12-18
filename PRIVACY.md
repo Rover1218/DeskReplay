@@ -29,8 +29,9 @@ This page says it in plain words.
 | A log of starts, stops and faults. It can name a clip that had a problem, but has no window titles and nothing from your screen | to find out what went wrong | at most two files of about 1 MB |
 
 The replay is in `%LOCALAPPDATA%\DeskReplay\buffer`, a newer version waits in
-`update` next to it, and the settings and log are in the folder above them. The copy from the Microsoft Store keeps them in its own
-folder, which Windows deletes with the app. If the PC loses power or DeskReplay
+`update` next to it, and the settings and log are in the folder above them. The copy
+from the Microsoft Store keeps them in its own folder, which Windows deletes with the
+app, and a portable copy in the `data` folder beside the program. If the PC loses power or DeskReplay
 crashes, what was left of the replay is deleted at the next start.
 
 ## What goes online
@@ -61,7 +62,8 @@ the same.
 - **Switch off** the PC's sound and the microphone on the Sound page, and the look
   for updates on the About page.
 - **Remove** DeskReplay in Windows Settings, Apps. Everything in the table above goes
-  with it but your saved clips.
+  with it but your saved clips. A portable copy is gone when you quit it and delete its
+  folder.
 
 ## The Microsoft Store and GitHub
 

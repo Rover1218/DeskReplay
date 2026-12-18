@@ -75,11 +75,6 @@ impl Places {
         self.program.parent().unwrap_or(&self.program)
     }
 
-    /// Lies beside the program.
-    fn licences(&self) -> PathBuf {
-        self.folder().join("Licences.txt")
-    }
-
     pub fn installed(&self) -> bool {
         self.program.is_file()
     }
@@ -100,8 +95,24 @@ pub fn install(
     if let Some(folder) = answers.and_then(|a| new_folder(a, in_use.as_deref())) {
         check_folder(folder)?;
     }
-    let closed = close_running(places)?;
-    let result = put_in_place(places, start_with_windows, answers);
+    with_app_closed(&places.program, || {
+        put_in_place(places, start_with_windows, answers)
+    })
+}
+
+/// Puts this program in the place of a portable copy, and nothing anywhere else.
+pub fn renew(program: &Path) -> Result<(), String> {
+    with_app_closed(program, || put_program(&this_program()?, program))
+}
+
+/// Does `work` while the app does not run. If it fails, a copy that was running is started
+/// again.
+fn with_app_closed(
+    program: &Path,
+    work: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let closed = close_running(program)?;
+    let result = work();
     if result.is_err()
         && let Some(program) = closed
         && let Err(e) = launch(&program, true)
@@ -111,8 +122,8 @@ pub fn install(
     result
 }
 
-/// For the Store's copy, which Windows has put in its place: only keeps the answers. Saved
-/// last, because their file says that the person was asked.
+/// For the Store's copy, which Windows has put in its place, and for a portable one: only
+/// keeps the answers. Saved last, because their file says that the person was asked.
 pub fn begin(start_with_windows: bool, answers: &Answers) -> Result<(), String> {
     if let Some(folder) = new_folder(answers, None) {
         check_folder(folder)?;
@@ -126,19 +137,27 @@ fn put_in_place(
     start_with_windows: bool,
     answers: Option<&Answers>,
 ) -> Result<(), String> {
-    let this = this_program()?;
-    if !same_file(&this, &places.program) {
-        copy_program(&this, &places.program)
-            .map_err(|e| format!("The app could not be copied into place: {e}"))?;
-    }
-    std::fs::write(places.licences(), LICENCES.join("\n"))
-        .map_err(|e| format!("The file with the licences could not be written: {e}"))?;
+    put_program(&this_program()?, &places.program)?;
     if let Some(answers) = answers {
         keep_answers(answers)?;
     }
     make_shortcut(places).map_err(|e| format!("The Start menu entry failed: {}", e.message()))?;
     list_in_settings(places).map_err(|e| format!("Windows' list of apps refused it: {e}"))?;
     startup::set(&places.program, start_with_windows).map_err(startup_words)
+}
+
+/// The program and the licences, which lie beside it.
+fn put_program(from: &Path, to: &Path) -> Result<(), String> {
+    if !same_file(from, to) {
+        copy_program(from, to)
+            .map_err(|e| format!("The app could not be copied into place: {e}"))?;
+    }
+    std::fs::write(licences_beside(to), LICENCES.join("\n"))
+        .map_err(|e| format!("The file with the licences could not be written: {e}"))
+}
+
+fn licences_beside(program: &Path) -> PathBuf {
+    program.with_file_name("Licences.txt")
 }
 
 fn startup_words(why: String) -> String {
@@ -152,7 +171,7 @@ fn keep_answers(answers: &Answers) -> Result<(), String> {
 
 /// Takes the app away: all but the person's clips.
 pub fn remove(places: &Places) -> Result<(), String> {
-    close_running(places)?;
+    close_running(&places.program)?;
     startup::forget(&places.program)
         .map_err(|e| format!("“Start with Windows” could not be turned off: {e}"))?;
     let words = |e: io::Error| format!("Some files could not be deleted: {e}");
@@ -189,8 +208,9 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 // ---- The running copy ----
 
-/// Asks the running app to quit and waits until it has; returns its program, if it ran.
-fn close_running(places: &Places) -> Result<Option<PathBuf>, String> {
+/// Asks the running app to quit and waits until it has; returns its program, if it ran. That
+/// is `usual`, should Windows not say.
+fn close_running(usual: &Path) -> Result<Option<PathBuf>, String> {
     let Ok(window) = (unsafe { FindWindowW(Names::of_this_copy().host, PCWSTR::null()) }) else {
         return Ok(None);
     };
@@ -208,7 +228,7 @@ fn close_running(places: &Places) -> Result<Option<PathBuf>, String> {
     let Some(process) = process_of(window) else {
         return refused().map(|()| None).map_err(String::from);
     };
-    let program = program_of(*process).unwrap_or_else(|| places.program.clone());
+    let program = program_of(*process).unwrap_or_else(|| usual.to_path_buf());
     if unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_err() {
         refused()?;
     }
@@ -272,6 +292,17 @@ fn save_answers(answers: &Answers, saved: &Path) -> io::Result<()> {
     answers.put_in(Settings::load(saved)).save(saved)
 }
 
+/// Whether the app can keep its files in its own folder. A portable copy cannot when it was
+/// unzipped in a folder for administrators, or on a disk that cannot be written to.
+pub fn check_own_folder() -> Result<(), String> {
+    try_folder(&system::app_dir()).map_err(|e| {
+        format!(
+            "DeskReplay cannot keep its files in the folder it was unzipped to. Move it to \
+             another one, such as Documents, and start it again. ({e})"
+        )
+    })
+}
+
 fn check_folder(folder: &Path) -> Result<(), String> {
     try_folder(folder).map_err(|e| {
         let folder = folder.display();
@@ -319,7 +350,7 @@ fn discard_program(places: &Places) -> io::Result<()> {
     } else {
         when_free(|| fine_if_missing(std::fs::remove_file(program)))?;
     }
-    fine_if_missing(std::fs::remove_file(places.licences()))?;
+    fine_if_missing(std::fs::remove_file(licences_beside(program)))?;
     // Only goes if it is empty: nothing else in it is ours.
     let _ = std::fs::remove_dir(places.folder());
     Ok(())
@@ -480,6 +511,28 @@ mod tests {
     }
 
     #[test]
+    fn a_portable_copy_is_replaced_where_it_lies_and_keeps_its_files() {
+        let folder = Folder::new("portable");
+        let program = folder.0.join("My DeskReplay.exe");
+        let from = folder.0.join("data").join("DeskReplay-Setup.exe");
+        std::fs::create_dir_all(from.parent().unwrap()).unwrap();
+        std::fs::write(&program, "old").unwrap();
+        std::fs::write(&from, "new").unwrap();
+        std::fs::write(folder.0.join("portable.txt"), "").unwrap();
+
+        put_program(&from, &program).unwrap();
+
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "new");
+        let mut names: Vec<_> = std::fs::read_dir(&folder.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let expected = ["Licences.txt", "My DeskReplay.exe", "data", "portable.txt"];
+        assert_eq!(names, expected);
+    }
+
+    #[test]
     fn the_mark_of_a_download_is_not_copied() {
         let folder = Folder::new("mark");
         let places = places(&folder);
@@ -519,7 +572,7 @@ mod tests {
         let places = places(&folder);
         std::fs::create_dir_all(places.folder()).unwrap();
         std::fs::write(&places.program, "program").unwrap();
-        std::fs::write(places.licences(), text).unwrap();
+        std::fs::write(licences_beside(&places.program), text).unwrap();
 
         discard_program(&places).unwrap();
         assert!(!places.folder().exists());

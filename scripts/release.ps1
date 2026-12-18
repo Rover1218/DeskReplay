@@ -1,12 +1,13 @@
-# Makes a release: raises the version, tests, builds, and makes both the Store's package and
-# the setup file with its signed update.json, from one and the same program.
+# Makes a release: raises the version, tests, builds, and makes the Store's package, the
+# setup file with its signed update.json, and the portable zip, all from one program.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -Version 1.0.1
 #   ... the same with -Publish: also commits, tags, pushes and puts it on GitHub
 #
-# Write what is new in dist\release-notes.md first; {sha256} in it becomes the setup's. It
-# needs the private key made by make-keys.ps1 and, for -Publish, the GitHub CLI (gh), signed
-# in. Installed copies find the release within about an hour.
+# Write what is new in dist\release-notes.md first; {sha256} in it becomes the setup's,
+# and {zip-sha256} the zip's. It needs the private key made by make-keys.ps1 and, for
+# -Publish, the GitHub CLI (gh), signed in. Running copies find the release within about
+# an hour.
 param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [string]$Keys,
@@ -50,10 +51,13 @@ try {
     $sign = @{ File = $setup; Version = $Version; Out = $offer }
     if ($Keys) { $sign.Keys = $Keys }
     & (Join-Path $PSScriptRoot 'sign-update.ps1') @sign
+    & (Join-Path $PSScriptRoot 'portable.ps1') -Program $setup
+    $zip = Join-Path $dist 'DeskReplay-portable-x64.zip'
     $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+    $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
     $text = Join-Path $dist 'release-notes-final.md'
-    [IO.File]::WriteAllText($text, [IO.File]::ReadAllText($notes).Replace('{sha256}', $hash))
-    Write-Host "Ready: $setup, $offer"
+    [IO.File]::WriteAllText($text, [IO.File]::ReadAllText($notes).Replace('{sha256}', $hash).Replace('{zip-sha256}', $zipHash))
+    Write-Host "Ready: $setup, $zip, $offer"
 
     if (-not $Publish) { return }
     if (git status --porcelain) {
@@ -61,6 +65,6 @@ try {
     }
     Step 'Tag' { git tag "v$Version" }
     Step 'Push' { git push origin HEAD "v$Version" }
-    # Both files at once: the newest release must never have one without the other.
-    Step 'Release' { & $Gh release create "v$Version" $setup $offer --title "DeskReplay $Version" --notes-file $text --latest }
+    # All at once: the newest release must never have one without the others.
+    Step 'Release' { & $Gh release create "v$Version" $setup $zip $offer --title "DeskReplay $Version" --notes-file $text --latest }
 } finally { Pop-Location }

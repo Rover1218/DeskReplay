@@ -6,6 +6,7 @@
 //! which leaves what it found in a folder and ends. So recording never carries the weight of
 //! Windows' network parts. The Store's copy does none of this: the Store updates it.
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::windows::fs::OpenOptionsExt;
@@ -20,7 +21,7 @@ use deskreplay::win::use_com;
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
 
-use super::{store, system, when};
+use super::{portable, store, system, when};
 
 /// Starts the helper's work.
 pub const LOOK: &str = "--look-for-update";
@@ -172,6 +173,22 @@ fn finished(folder: &Path, now: &str) -> Option<Finished> {
     } else {
         Finished::New
     })
+}
+
+// ---- Putting it in place ----
+
+/// The portable program whose place the update takes; none for an installed copy.
+fn renewed_program() -> std::io::Result<Option<PathBuf>> {
+    portable::is_portable()
+        .then(std::env::current_exe)
+        .transpose()
+}
+
+fn setup_args(portable: Option<&Path>) -> Vec<OsString> {
+    match portable {
+        Some(program) => vec![portable::RENEW.into(), program.into()],
+        None => vec!["--silent".into()],
+    }
 }
 
 // ---- Where things stand ----
@@ -394,9 +411,11 @@ impl Updates {
         let note = self.folder.join(FROM_FILE);
         std::fs::write(&note, env!("CARGO_PKG_VERSION"))
             .map_err(|e| format!("The update could not start: {e}"))?;
-        let started = Command::new(self.folder.join(SETUP_FILE))
-            .arg("--silent")
-            .spawn();
+        let started = renewed_program().and_then(|program| {
+            Command::new(self.folder.join(SETUP_FILE))
+                .args(setup_args(program.as_deref()))
+                .spawn()
+        });
         drop(held);
         match started {
             Ok(child) => {
@@ -506,6 +525,14 @@ mod tests {
         let version = ready_in(&folder.0, OLDER).map(|offer| offer.version);
         assert_eq!(version.as_deref(), Some("0.0.1"));
         assert_eq!(*release.2.borrow(), [OFFER_FILE, SETUP_FILE, OFFER_FILE]);
+    }
+
+    #[test]
+    fn an_update_installs_the_app_or_renews_the_portable_copy() {
+        assert_eq!(setup_args(None), ["--silent"]);
+        let program = Path::new(r"D:\My tools\DeskReplay.exe");
+        let expected = ["--renew-portable", r"D:\My tools\DeskReplay.exe"];
+        assert_eq!(setup_args(Some(program)), expected);
     }
 
     #[test]

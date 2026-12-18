@@ -1,6 +1,6 @@
 //! The setup window: installs, updates or removes the app, in the app's own look. In the
-//! Store's copy it is the welcome, which asks the same before the first recording. The work
-//! is done by `install` on a thread of its own, so the window never freezes.
+//! Store's and the portable copy it is the welcome, which asks the same before the first
+//! recording. The work is done by `install` on a thread of its own, so the window never freezes.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -31,7 +31,8 @@ use super::scene::Rect;
 use super::tray::{self, Light};
 use super::ui::{self, Builder};
 use super::{
-    Names, combo, sample, snapshot, start_window_parts, startup, system, theme, use_window_com,
+    Names, combo, portable, sample, snapshot, start_window_parts, startup, system, theme,
+    use_window_com,
 };
 
 /// The work is done; its result waits in the sheet.
@@ -74,8 +75,7 @@ const TITLE_BAR: i32 = 40;
 
 /// Does a setup or uninstall run of the program; returns the process exit code.
 pub fn run(job: Job, args: &[String]) -> i32 {
-    // Setup runs from wherever it was downloaded to: files lying beside it are not loaded.
-    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+    use_only_windows_files();
     let names = Names::of_this_copy();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     let silent = has("--silent");
@@ -95,7 +95,26 @@ pub fn run(job: Job, args: &[String]) -> i32 {
     }
 }
 
-/// The Store copy's first start: asks, and keeps the answers. False if the person does not
+/// Setup runs from wherever it was downloaded to: files lying beside it are not loaded.
+fn use_only_windows_files() {
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
+/// An update of the portable copy at `program`, without a window; returns the process exit
+/// code.
+pub fn renew(program: &Path) -> i32 {
+    use_only_windows_files();
+    if !super::only_copy(Names::of_this_copy().setup_running) {
+        return 1;
+    }
+    exit_code(if portable::is_portable() {
+        install::renew(program).and_then(|()| launch_quietly(program))
+    } else {
+        Err(format!("{} is no portable copy", program.display()))
+    })
+}
+
+/// The first start of the Store's or a portable copy: asks, and keeps the answers. False if the person does not
 /// want to start yet.
 pub fn welcome(names: &Names, args: &[String]) -> bool {
     show(Job::Welcome, names, args) == Some(true)
@@ -137,10 +156,17 @@ fn without_window(job: Job) -> i32 {
     let done = if job == Job::Remove {
         install::remove(&places)
     } else {
-        install::install(&places, switch_begins_on(&places), None).and_then(|()| {
-            install::launch(&places.program, true).map_err(|e| format!("It did not start: {e}"))
-        })
+        install::install(&places, switch_begins_on(&places), None)
+            .and_then(|()| launch_quietly(&places.program))
     };
+    exit_code(done)
+}
+
+fn launch_quietly(program: &Path) -> Result<(), String> {
+    install::launch(program, true).map_err(|e| format!("It did not start: {e}"))
+}
+
+fn exit_code(done: Result<(), String>) -> i32 {
     match done {
         Ok(()) => 0,
         Err(why) => {
@@ -152,6 +178,16 @@ fn without_window(job: Job) -> i32 {
 
 fn switch_begins_on(places: &Places) -> bool {
     startup_begins_on(places.installed(), startup::on_for_any_copy())
+}
+
+/// What the welcome says at the bottom.
+fn welcome_foot(save_keys: &str, portable: bool) -> String {
+    let more = if portable {
+        "Its settings stay in the “data” folder beside the program."
+    } else {
+        "If Windows asks about a border, Yes hides its yellow frame."
+    };
+    format!("{save_keys} saves a clip. {more}")
 }
 
 // ---- What the window says ----
@@ -498,7 +534,11 @@ fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet
     };
     let asked = (job != Job::Remove).then(|| {
         let screen = screen_size(screens, &settings);
-        let starts = job == Job::Welcome || switch_begins_on(&places);
+        // A portable copy leaves nothing in Windows unless the person says so.
+        let starts = match job {
+            Job::Welcome => !portable::is_portable(),
+            _ => switch_begins_on(&places),
+        };
         card.ask(&settings, screen, starts)
     });
     let lines = card.lines;
@@ -519,10 +559,7 @@ fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet
     let main = button(Kind::Primary, says.action, place, IDOK.0);
     let cancel = button(Kind::Standard, says.cancel, (right, BUTTON_W), IDCANCEL.0);
     let foot = match job {
-        Job::Welcome => format!(
-            "{} saves a clip. If Windows asks about a border, Yes hides its yellow frame.",
-            settings.save_hotkey.text()
-        ),
+        Job::Welcome => welcome_foot(&settings.save_hotkey.text(), portable::is_portable()),
         _ => format!("The app goes in {}", sample::folder_text(places.folder())),
     };
     let mut sheet = Sheet {
@@ -966,6 +1003,14 @@ mod tests {
         assert!(says.words.contains("nothing is sent anywhere"));
         assert_eq!(says.action, "Start recording");
         assert_eq!(says.cancel, "Not now");
+    }
+
+    #[test]
+    fn the_portable_welcome_says_where_its_files_are() {
+        let foot = welcome_foot("Alt+F10", true);
+        assert!(foot.starts_with("Alt+F10 saves a clip. "));
+        assert!(foot.contains("“data” folder beside the program"));
+        assert!(welcome_foot("Alt+F10", false).contains("yellow frame"));
     }
 
     #[test]

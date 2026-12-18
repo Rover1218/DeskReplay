@@ -19,7 +19,7 @@ Please include:
 
 - what the problem is and what someone could do with it;
 - the steps to show it, and the DeskReplay and Windows versions;
-- how you installed DeskReplay (setup or the Microsoft Store).
+- how you installed DeskReplay (setup, portable zip or the Microsoft Store).
 
 You'll get a reply as soon as possible. Once a fix is out, the report can be made
 public, with credit to you if you'd like.
@@ -34,8 +34,8 @@ public, with credit to you if you'd like.
   it fetches an update and again before it starts one, and never takes a version
   that isn't newer than the one running. The rules are in
   [src/update.rs](src/update.rs).
-- The setup file isn't signed with a certificate. Get it only from this project's
-  [releases](https://github.com/Rover1218/DeskReplay/releases); each release
-  gives the file's SHA-256, which `Get-FileHash DeskReplay-Setup.exe` shows too.
+- The setup and the portable copy aren't signed with a certificate. Get them only from
+  this project's [releases](https://github.com/Rover1218/DeskReplay/releases); each
+  release gives the files' SHA-256, which `Get-FileHash DeskReplay-Setup.exe` shows too.
 - The replay and the clips are ordinary files that other programs run by you can
   read. What is kept, and for how long, is in [PRIVACY.md](PRIVACY.md).

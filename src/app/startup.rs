@@ -28,7 +28,7 @@ pub fn set_for_this_copy(on: bool) -> Result<(), String> {
     if store::is_store_copy() {
         return store::start_with_windows(on);
     }
-    set(&this_program()?, on)
+    choose_in(keys(), &this_program()?, on)
 }
 
 /// Only for a choice the person made: there is one entry for all copies, and an "off" from
@@ -56,6 +56,15 @@ fn set_in(keys: &Keys, program: &Path, on: bool) -> Result<(), String> {
         registry::delete(keys.startup, VALUE)?;
     }
     registry::delete(keys.turned_off, VALUE)
+}
+
+/// A copy that does not want to start says nothing about the others.
+fn choose_in(keys: &Keys, program: &Path, on: bool) -> Result<(), String> {
+    if on {
+        set_in(keys, program, true)
+    } else {
+        forget_in(keys, program)
+    }
 }
 
 fn forget_in(keys: &Keys, program: &Path) -> Result<(), String> {
@@ -120,6 +129,18 @@ mod tests {
             assert!(!on_in(keys, Some(program)));
             set_in(keys, program, true).unwrap();
             assert!(on_in(keys, Some(program)));
+        });
+    }
+
+    #[test]
+    fn a_copy_that_does_not_want_to_start_leaves_the_entry_of_another() {
+        with_keys("choose", |keys| {
+            let (installed, other) = (Path::new(INSTALLED), Path::new(OTHER));
+            choose_in(keys, installed, true).unwrap();
+            choose_in(keys, other, false).unwrap();
+            assert!(on_in(keys, Some(installed)));
+            choose_in(keys, installed, false).unwrap();
+            assert!(!on_in(keys, None));
         });
     }
 

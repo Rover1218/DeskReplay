@@ -11,6 +11,7 @@ mod combo;
 mod engine;
 mod install;
 mod look;
+mod portable;
 mod registry;
 mod report;
 mod sample;
@@ -196,9 +197,12 @@ pub fn run() -> i32 {
     if args.iter().any(|a| a == update::LOOK) {
         return update::look();
     }
+    if let Some(program) = portable::to_update(&args) {
+        return setup::renew(&program);
+    }
     let program = std::env::current_exe().unwrap_or_default();
-    // Windows installs and removes the Store's copy itself.
-    let job = if store::is_store_copy() {
+    // Windows installs and removes the Store's copy itself, and a portable one is not installed.
+    let job = if store::is_store_copy() || portable::is_portable() {
         Job::App
     } else {
         Job::of(&program, &args)
@@ -257,9 +261,15 @@ fn run_app(args: &[String]) -> i32 {
         return 0;
     }
     start_window_parts();
-    if store::is_store_copy() && !settings_path().exists() {
-        // The Store cannot ask anything while it installs, so the first start does. Nothing
-        // is recorded before the person has answered.
+    if portable::is_portable()
+        && let Err(why) = install::check_own_folder()
+    {
+        ui::tell(HWND(std::ptr::null_mut()), "DeskReplay", &why);
+        return 1;
+    }
+    if (store::is_store_copy() || portable::is_portable()) && !settings_path().exists() {
+        // No setup has asked anything, so the first start does. Nothing is recorded before
+        // the person has answered.
         if background || !setup::welcome(&names, args) {
             return 0;
         }

@@ -63,6 +63,9 @@ Put an `update.json` and a `DeskReplay-Setup.exe` of a higher version there. The
 must be signed: `scripts\make-keys.ps1` makes a key, and `scripts\sign-update.ps1`
 writes the offer. Your own key replaces `res\update-key.txt`; don't commit that.
 
+`scripts\portable.ps1 -Program some\deskreplay.exe` makes the portable zip. Set
+`DESKREPLAY_HOME` to `.` for a portable test copy, so its files stay in its `data` folder.
+
 ### The pictures
 
 With `DESKREPLAY_SAMPLE` set to a scale such as `144`, a test copy shows made-up

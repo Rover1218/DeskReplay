@@ -102,6 +102,10 @@ The Microsoft Store's copy is the same file in an MSIX package (`package/store`,
 startup task in place of a registry entry, and asking Windows once to leave out the
 yellow frame around a recorded screen.
 
+A copy with `portable.txt` beside it is a portable one (`app/portable.rs`). It keeps
+everything in a `data` folder there, never installs itself, and asks the setup's
+questions once, at its first start.
+
 ## Updates
 
 Half a minute after the start and then every hour, unless a program fills the screen, the
@@ -115,11 +119,14 @@ the three (ECDSA P-256). The public half of the key is in `res/update-key.txt` a
 the program; the private half is nowhere near GitHub. The rules are in `update.rs`,
 without any network, and the rest is in `app/update.rs`. The app checks the signature and
 the file itself, again when the person clicks **Update**, and keeps the file from being
-changed while it starts. From there it is an ordinary `--silent` setup. The next start
-says how it went and tidies up.
+changed while it starts. From there it is an ordinary `--silent` setup. For a portable
+copy it is `--renew-portable` with that copy's path instead: the new program waits until
+the old one has quit and takes its place in the same folder. If that fails, the old one
+stays and is started again. The next start says how it went and tidies up.
 
-`scripts/release.ps1` makes a release: it builds once, for the Store's package and the
-setup alike, signs the offer, and puts both files on GitHub at the same time.
+`scripts/release.ps1` makes a release: it builds once, for the Store's package, the
+setup and the portable zip alike, signs the offer, and puts the files on GitHub at the
+same time.
 
 ## Where things are
 
