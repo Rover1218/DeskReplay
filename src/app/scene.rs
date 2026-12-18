@@ -1,6 +1,6 @@
 //! What the main window draws itself rather than with controls: the background, the side
-//! menu's name and footer, the white cards behind the settings with their titles and notes,
-//! the state card on Home, and the bar that offers to apply changes.
+//! menu's footer, the cards behind the settings with their titles and notes, the
+//! state card on Home, the cards of This PC, and the bar that offers to apply changes.
 //!
 //! It lives apart from the app's state, so painting never waits on that. Changing it only
 //! marks the part of the window that changed; Windows asks for the paint later.
@@ -9,10 +9,15 @@ use std::cell::RefCell;
 
 use deskreplay::paint::{Area, Canvas};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, DT_CALCRECT, DrawTextW, EndPaint, GetDC, HDC, IntersectClipRect, InvalidateRect,
+    PAINTSTRUCT, ReleaseDC, SelectClipRgn, SelectObject,
+};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 
 use super::look::{self, Fonts, scale};
+use super::report::Section;
+use super::theme::{self, Theme};
 
 /// A rectangle in 96-dpi units: left, top, width, height.
 pub type Rect = (i32, i32, i32, i32);
@@ -32,20 +37,22 @@ pub const CARD_GAP: i32 = 20;
 pub const PAD: i32 = 16;
 
 /// Home: the state card, its button column, and the clips card.
-pub const HERO: Rect = (X, TOP, W, 172);
+pub const HERO: Rect = (X, TOP, W, 148);
 pub const SIDE_W: i32 = 196;
 pub const SIDE_X: i32 = X + W - 24 - SIDE_W;
-const BAR_W: i32 = SIDE_X - 24 - (X + 24);
-const DOT: (i32, i32) = (X + 30, TOP + 38);
-const HERO_TITLE: Rect = (X + 52, TOP + 20, BAR_W - 28, 36);
-const HERO_DETAIL: Rect = (X + 52, TOP + 56, BAR_W - 28, 20);
-const REPLAY: Rect = (X + 24, TOP + 94, BAR_W, 22);
-const REPLAY_BAR: Rect = (X + 24, TOP + 122, BAR_W, 6);
-const HINT: Rect = (X + 24, TOP + 136, BAR_W, 34);
-pub const CLIPS_HEADING: Rect = (X, 268, W, 32);
-pub const CLIPS: Rect = (X, 306, W, 310);
-pub const LIST: Rect = (X + 1, CLIPS.1 + 1, W - 2, 248);
-pub const CLIP_BUTTONS_Y: i32 = CLIPS.1 + CLIPS.3 - 14 - 34;
+const DOT: (i32, i32) = (X + 30, TOP + 36);
+const HERO_X: i32 = X + 52;
+const HERO_W: i32 = SIDE_X - 20 - HERO_X;
+const HERO_TITLE: Rect = (HERO_X, TOP + 18, HERO_W, 36);
+/// Two lines, with the hint under them; a problem, which has no hint, takes its room too.
+const HERO_DETAIL: Rect = (HERO_X, TOP + 56, HERO_W, 40);
+const HERO_PROBLEM: Rect = (HERO_X, TOP + 56, HERO_W, 80);
+const HINT: Rect = (HERO_X, TOP + 102, HERO_W, 34);
+pub const CLIPS_HEADING: Rect = (X, 244, W, 32);
+pub const CLIPS: Rect = (X, 282, W, 334);
+pub const LIST: Rect = (X + 1, CLIPS.1 + 1, W - 2, CLIPS.3 - 2);
+/// This PC's part that scrolls, under its title.
+const SCROLLED: Rect = (X - 8, TOP - 6, W + 36, HEIGHT - TOP + 6);
 /// The bar that offers to apply changes, and the side menu's footer.
 pub const BAR: Rect = (X, HEIGHT - 60, W, 48);
 const MEMORY: Rect = (22, HEIGHT - 104, NAV_W - 36, 40);
@@ -57,11 +64,14 @@ pub struct Row {
     pub note: String,
     /// Where the words must stop, before the control.
     pub text_right: i32,
+    pub height: i32,
     pub enabled: bool,
-    /// A box drawn around a control that has none of its own.
-    pub field: Option<Rect>,
+    /// The note is something to look at, such as a hotkey that is taken.
+    pub warning: bool,
     /// The note is a folder, shortened in the middle when long.
     pub path: bool,
+    /// A long note goes over several lines.
+    pub wrap: bool,
 }
 
 impl Row {
@@ -71,9 +81,11 @@ impl Row {
             title: title.into(),
             note: note.into(),
             text_right: X + W - PAD,
+            height: ROW_H,
             enabled: true,
-            field: None,
+            warning: false,
             path: false,
+            wrap: false,
         }
     }
 }
@@ -89,7 +101,6 @@ pub struct Card {
 pub struct Footer {
     pub area: Rect,
     pub text: String,
-    pub warning: bool,
 }
 
 pub struct Page {
@@ -98,6 +109,8 @@ pub struct Page {
     pub footer: Option<Footer>,
     /// Holds settings, so the bar to apply changes shows on it.
     pub settings: bool,
+    /// Its cards scroll when they do not all fit.
+    pub scrolls: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,11 +127,6 @@ pub struct Status {
     pub tone: Tone,
     pub title: String,
     pub detail: String,
-    /// The words over the bar, at its left and right.
-    pub label: String,
-    pub amount: String,
-    /// How full the bar is, from 0 to 1.
-    pub filled: f32,
     pub hint: String,
 }
 
@@ -126,26 +134,25 @@ pub struct Scene {
     hwnd: HWND,
     dpi: u32,
     fonts: Fonts,
-    /// The app's icon in the side menu, drawn at its size in pixels.
-    icon: (u32, Vec<u32>),
     page: usize,
     pages: Vec<Page>,
     status: Status,
     memory: String,
     dirty: bool,
     clips_empty: bool,
+    /// How far This PC is scrolled, and how tall its cards are, in 96-dpi units.
+    scroll: i32,
+    content: i32,
 }
 
 pub const HOME: usize = 0;
 
 impl Scene {
     pub fn new(hwnd: HWND, dpi: u32, fonts: Fonts, pages: Vec<Page>) -> Self {
-        let size = scale(24, dpi) as u32;
         Self {
             hwnd,
             dpi,
             fonts,
-            icon: (size, deskreplay::icon::pixels(size, deskreplay::icon::RED)),
             page: HOME,
             pages,
             status: Status {
@@ -155,6 +162,8 @@ impl Scene {
             memory: String::new(),
             dirty: false,
             clips_empty: true,
+            scroll: 0,
+            content: 0,
         }
     }
 
@@ -204,187 +213,227 @@ impl Scene {
 
     // ---- Painting ----
 
+    /// The page's cards, moved up by how far the page is scrolled.
+    fn moved(&self, (x, y, w, h): Rect) -> Rect {
+        (x, y - self.scroll_now(), w, h)
+    }
+
+    fn scroll_now(&self) -> i32 {
+        let scrolls = self.pages.get(self.page).is_some_and(|p| p.scrolls);
+        if scrolls { self.scroll } else { 0 }
+    }
+
     fn shapes(&self, c: &mut Canvas) {
-        c.fill(look::PAGE);
-        c.picture(self.px(20), self.px(22), self.icon.0, &self.icon.1);
-        let page = &self.pages[self.page];
+        let t = theme::current();
+        c.fill(t.page);
+        let Some(page) = self.pages.get(self.page) else {
+            return;
+        };
         for card in &page.cards {
-            self.card_shapes(c, card);
+            self.card_shapes(c, card, &t);
+        }
+        if page.scrolls {
+            // The title stays; the cards pass under it.
+            let band = self.area((X - 8, 0, W + 36, TOP - 6));
+            c.rounded(band, 0.0, t.page);
+            self.scroll_bar(c, &t);
         }
         if self.page == HOME {
-            self.home_shapes(c);
+            self.home_shapes(c, &t);
         }
         if self.bar_shown() {
-            c.framed(self.area(BAR), self.s(6.0), look::CARD, look::CARD_BORDER);
+            let bar = self.area(BAR);
+            c.framed(bar, self.s(6.0), t.card, t.card_border);
         }
     }
 
-    fn line(&self, c: &mut Canvas, (x, y, w): (i32, i32, i32)) {
-        let a = self.area((x, y, w, 1));
-        c.rounded(Area::new(a.x, a.y, a.w, 1.0), 0.0, look::DIVIDER);
+    fn scroll_bar(&self, c: &mut Canvas, t: &Theme) {
+        let view = HEIGHT - TOP - 16;
+        if self.content <= view {
+            return;
+        }
+        let length = (view * view / self.content).max(24);
+        let most = self.content - view;
+        let top = TOP + (view - length) * self.scroll / most.max(1);
+        let a = self.area((X + W + 10, top, 3, length));
+        c.rounded(a, a.w / 2.0, t.strong);
     }
 
-    fn card_shapes(&self, c: &mut Canvas, card: &Card) {
-        c.framed(
-            self.area(card.area),
-            self.s(6.0),
-            look::CARD,
-            look::CARD_BORDER,
-        );
+    fn card_shapes(&self, c: &mut Canvas, card: &Card, t: &Theme) {
+        let area = self.area(self.moved(card.area));
+        c.framed(area, self.s(6.0), t.card, t.card_border);
         for row in card.rows.iter().skip(1) {
-            self.line(c, (X + PAD, row.top, W - 2 * PAD));
-        }
-        for field in card.rows.iter().filter_map(|r| r.field) {
-            let a = self.area(field);
-            c.framed(a, self.s(4.0), look::CARD, look::FIELD_BORDER);
-            let inset = self.s(4.0);
-            let line = Area::new(a.x + inset, a.y + a.h - 1.0, a.w - 2.0 * inset, 1.0);
-            c.rounded(line, 0.0, look::FIELD_LINE);
+            let line = self.area(self.moved((X + 1, row.top, W - 2, 1)));
+            c.rounded(Area { h: 1.0, ..line }, 0.0, t.divider);
         }
     }
 
-    fn home_shapes(&self, c: &mut Canvas) {
-        let (tint, colour) = match self.status.tone {
-            Tone::Recording => (look::RED_TINT, look::RED),
-            Tone::Quiet => (look::GREY_TINT, look::GREY),
-            Tone::Problem => (look::AMBER_TINT, look::AMBER),
+    fn home_shapes(&self, c: &mut Canvas, t: &Theme) {
+        let (halo, colour) = match self.status.tone {
+            Tone::Recording => (t.red_tint, t.red),
+            Tone::Quiet => (t.control, t.text_soft),
+            Tone::Problem => (t.caution_tint, t.caution),
         };
         let (cx, cy) = (self.px(DOT.0) as f32, self.px(DOT.1) as f32);
-        c.circle(cx, cy, self.s(12.0), tint);
+        c.circle(cx, cy, self.s(12.0), halo);
         c.circle(cx, cy, self.s(6.0), colour);
-        let track = self.area(REPLAY_BAR);
-        let round = track.h / 2.0;
-        c.rounded(track, round, look::TRACK);
-        let filled = self.status.filled.clamp(0.0, 1.0);
-        if filled > 0.0 {
-            let width = (track.w * filled).max(track.h);
-            c.rounded(Area { w: width, ..track }, round, colour);
-        }
-        self.line(c, (X + 1, LIST.1 + LIST.3, W - 2));
     }
 
     fn texts(&self, dc: HDC) {
-        let f = &self.fonts;
-        let name = self.rect((52, 20, NAV_W - 64, 30));
-        look::text(dc, f.strong, look::TEXT, name, "DeskReplay", look::LEFT);
+        let (f, t) = (&self.fonts, theme::current());
         let memory = self.rect(MEMORY);
-        look::text(
-            dc,
-            f.small,
-            look::TEXT_SOFT,
-            memory,
-            &self.memory,
-            look::WRAP,
-        );
-        let page = &self.pages[self.page];
-        let title = self.rect((X, 20, W, 44));
-        look::text(dc, f.title, look::TEXT, title, page.title, look::LEFT);
-        for card in &page.cards {
-            self.card_texts(dc, card);
+        look::text(dc, f.small, t.text_soft, memory, &self.memory, look::WRAP);
+        let Some(page) = self.pages.get(self.page) else {
+            return;
+        };
+        if page.scrolls {
+            // The rows' words stop at the title as their cards do.
+            let r = self.rect(SCROLLED);
+            let _ = unsafe { IntersectClipRect(dc, r.left, r.top, r.right, r.bottom) };
         }
+        for card in &page.cards {
+            self.card_texts(dc, card, &t);
+        }
+        let _ = unsafe { SelectClipRgn(dc, None) };
+        let title = self.rect((X, 20, W, 44));
+        look::text(dc, f.title, t.text, title, page.title, look::LEFT);
         if let Some(footer) = &page.footer {
-            let colour = if footer.warning {
-                look::AMBER_TEXT
-            } else {
-                look::TEXT_SOFT
-            };
             let area = self.rect(footer.area);
-            look::text(dc, f.small, colour, area, &footer.text, look::WRAP);
+            look::text(dc, f.small, t.text_soft, area, &footer.text, look::WRAP);
         }
         if self.page == HOME {
-            self.home_texts(dc);
+            self.home_texts(dc, &t);
         }
         if self.bar_shown() {
             let words = self.rect((BAR.0 + PAD, BAR.1, W / 2, BAR.3));
             let text = "Your changes are not applied yet.";
-            look::text(dc, f.body, look::TEXT, words, text, look::LEFT);
+            look::text(dc, f.body, t.text, words, text, look::LEFT);
         }
     }
 
-    fn card_texts(&self, dc: HDC, card: &Card) {
+    fn card_texts(&self, dc: HDC, card: &Card, t: &Theme) {
         let f = &self.fonts;
+        let place = |rect: Rect| self.rect(self.moved(rect));
         if let Some((heading, y)) = &card.heading {
-            let area = self.rect((X + 2, *y, W, HEADING_H - 8));
-            look::text(dc, f.strong, look::TEXT, area, heading, look::LEFT);
+            let area = place((X + 2, *y, W, HEADING_H - 8));
+            look::text(dc, f.strong, t.text, area, heading, look::LEFT);
         }
         for row in &card.rows {
-            let (title, note) = if row.enabled {
-                (look::TEXT, look::TEXT_SOFT)
-            } else {
-                (look::TEXT_OFF, look::TEXT_OFF)
+            let (title, note) = match row {
+                Row { enabled: false, .. } => (t.text_off, t.text_off),
+                Row { warning: true, .. } => (t.text, t.caution_text),
+                _ => (t.text, t.text_soft),
             };
             let width = row.text_right - (X + PAD);
             if row.note.is_empty() {
-                let area = self.rect((X + PAD, row.top, width, ROW_H));
+                let area = place((X + PAD, row.top, width, row.height));
                 look::text(dc, f.body, title, area, &row.title, look::LEFT);
                 continue;
             }
-            let area = self.rect((X + PAD, row.top + 9, width, 20));
+            let area = place((X + PAD, row.top + 9, width, 20));
             look::text(dc, f.body, title, area, &row.title, look::LEFT);
-            let area = self.rect((X + PAD, row.top + 30, width, 18));
-            let format = if row.path { look::PATH } else { look::LEFT };
+            let area = place((X + PAD, row.top + 30, width, row.height - 30 - 8));
+            let format = match row {
+                Row { path: true, .. } => look::PATH,
+                Row { wrap: true, .. } => look::WRAP,
+                _ => look::LEFT,
+            };
             look::text(dc, f.small, note, area, &row.note, format);
         }
     }
 
-    fn home_texts(&self, dc: HDC) {
+    fn home_texts(&self, dc: HDC, t: &Theme) {
         let (f, st) = (&self.fonts, &self.status);
-        let colour = match st.tone {
-            Tone::Recording => look::RED,
-            Tone::Quiet => look::TEXT,
-            Tone::Problem => look::AMBER_TEXT,
+        let title = if st.tone == Tone::Problem {
+            t.caution_text
+        } else {
+            t.text
         };
-        let soft = look::TEXT_SOFT;
-        look::text(
-            dc,
-            f.hero,
-            colour,
-            self.rect(HERO_TITLE),
-            &st.title,
-            look::LEFT,
-        );
-        look::text(
-            dc,
-            f.body,
-            soft,
-            self.rect(HERO_DETAIL),
-            &st.detail,
-            look::LEFT,
-        );
-        look::text(
-            dc,
-            f.strong,
-            look::TEXT,
-            self.rect(REPLAY),
-            &st.label,
-            look::LEFT,
-        );
-        look::text(
-            dc,
-            f.small,
-            soft,
-            self.rect(REPLAY),
-            &st.amount,
-            look::RIGHT,
-        );
-        look::text(dc, f.small, soft, self.rect(HINT), &st.hint, look::WRAP);
-        let heading = self.rect((X + 2, CLIPS_HEADING.1, 200, CLIPS_HEADING.3));
-        look::text(dc, f.strong, look::TEXT, heading, "Clips", look::LEFT);
+        let left = look::LEFT;
+        let put = |font, colour, rect, text: &str, format| {
+            look::text(dc, font, colour, self.rect(rect), text, format);
+        };
+        put(f.hero, title, HERO_TITLE, &st.title, left);
+        let detail = if st.hint.is_empty() {
+            HERO_PROBLEM
+        } else {
+            HERO_DETAIL
+        };
+        put(f.body, t.text_soft, detail, &st.detail, look::WRAP);
+        put(f.small, t.text_soft, HINT, &st.hint, look::WRAP);
+        let heading = (X + 2, CLIPS_HEADING.1, 120, CLIPS_HEADING.3);
+        put(f.strong, t.text, heading, "Clips", left);
         if self.clips_empty {
-            let (x, y, w, _) = LIST;
-            let title = self.rect((x, y + 90, w, 24));
-            look::text(
-                dc,
+            let (x, y, w, h) = LIST;
+            let middle = y + h / 2;
+            put(
                 f.strong,
-                look::TEXT,
-                title,
+                t.text,
+                (x, middle - 24, w, 24),
                 "No clips yet",
                 look::CENTRE,
             );
-            let note = self.rect((x, y + 116, w, 20));
-            let text = "Press the red Save button above, or the save hotkey in any game.";
-            look::text(dc, f.small, soft, note, text, look::CENTRE);
+            let text = "Press Save above, or the save hotkey in any game.";
+            put(
+                f.small,
+                t.text_soft,
+                (x, middle + 2, w, 20),
+                text,
+                look::CENTRE,
+            );
         }
+    }
+
+    // ---- This PC ----
+
+    /// How tall `text` is in the small font when it may take several lines, in 96-dpi units.
+    fn note_height(&self, text: &str, width: i32) -> i32 {
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut rect = RECT {
+            right: self.px(width),
+            ..Default::default()
+        };
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            let old = SelectObject(dc, self.fonts.small.into());
+            DrawTextW(dc, &mut wide, &mut rect, look::WRAP | DT_CALCRECT);
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.hwnd), dc);
+        }
+        (rect.bottom * 96 / self.dpi.max(1) as i32) + 1
+    }
+
+    /// Lays out what was found on the PC as cards; returns them and their height.
+    fn report_cards(&self, sections: &[Section]) -> (Vec<Card>, i32) {
+        let width = W - 2 * PAD;
+        let mut y = TOP;
+        let mut cards = Vec::new();
+        for section in sections {
+            if !cards.is_empty() {
+                y += CARD_GAP;
+            }
+            let heading = Some((section.heading.clone(), y));
+            y += HEADING_H;
+            let top = y;
+            let mut rows = Vec::new();
+            for line in &section.lines {
+                let mut row = Row::new(y, &line.title, &line.note);
+                if !line.note.is_empty() {
+                    row.wrap = true;
+                    row.height = row
+                        .height
+                        .max(30 + self.note_height(&line.note, width) + 10);
+                }
+                y += row.height;
+                rows.push(row);
+            }
+            cards.push(Card {
+                heading,
+                area: (X, top, W, y - top),
+                rows,
+            });
+        }
+        (cards, y - TOP)
     }
 }
 
@@ -406,6 +455,13 @@ fn busy() -> bool {
     SCENE.with(|cell| cell.try_borrow_mut().is_err())
 }
 
+/// Asks for another paint of `hwnd`, when the scene was in use and so nothing was drawn.
+pub fn paint_again_if_busy(hwnd: HWND, drawn: bool) {
+    if !drawn && busy() {
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+}
+
 /// For WM_PAINT.
 pub fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
@@ -419,6 +475,52 @@ pub fn paint(hwnd: HWND) {
         // Changed while being painted: paint again when it is done.
         let _ = unsafe { InvalidateRect(Some(hwnd), Some(&area), false) };
     }
+}
+
+/// Lends the window's fonts and dpi, for the parts drawn elsewhere.
+pub fn with_fonts<R>(f: impl FnOnce(&Fonts, u32) -> R) -> Option<R> {
+    with(|s| f(&s.fonts, s.dpi))
+}
+
+/// Draws everything again, after the colours change.
+pub fn retheme() {
+    with(|s| s.invalidate((0, 0, WIDTH, HEIGHT)));
+}
+
+/// Shows what was found on the PC, on page `page`.
+pub fn set_report(page: usize, sections: &[Section]) {
+    with(|s| {
+        let (cards, content) = s.report_cards(sections);
+        let Some(target) = s.pages.get_mut(page) else {
+            return;
+        };
+        target.cards = cards;
+        s.content = content;
+        s.scroll = s.scroll.clamp(0, most_scroll(content));
+        if s.page == page {
+            s.invalidate(SCROLLED);
+        }
+    });
+}
+
+fn most_scroll(content: i32) -> i32 {
+    (content - (HEIGHT - TOP - 16)).max(0)
+}
+
+/// Scrolls the page shown by `by` (96-dpi units), when it scrolls; returns whether it does.
+pub fn scroll(by: i32) -> bool {
+    with(|s| {
+        if !s.pages.get(s.page).is_some_and(|p| p.scrolls) {
+            return false;
+        }
+        let to = (s.scroll + by).clamp(0, most_scroll(s.content));
+        if to != s.scroll {
+            s.scroll = to;
+            s.invalidate((X - 8, 0, W + 36, HEIGHT));
+        }
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// For WM_DRAWITEM.
@@ -437,6 +539,7 @@ pub fn set_page(page: usize) {
     with(|s| {
         if s.page != page && page < s.pages.len() {
             s.page = page;
+            s.scroll = 0;
             s.invalidate((0, 0, WIDTH, HEIGHT));
         }
     });
@@ -482,14 +585,27 @@ pub fn set_row(at: At, note: Option<&str>, enabled: Option<bool>) {
     });
 }
 
-pub fn set_footer(page: usize, text: &str, warning: bool) {
+/// Changes a row's note, marking it as something to look at when `warning`.
+pub fn warn_row(at: At, note: &str, warning: bool) {
+    with(|s| {
+        let Some(row) = s.row_mut(at) else { return };
+        let changed = row.note != note || row.warning != warning;
+        row.note = note.to_string();
+        row.warning = warning;
+        let top = row.top;
+        if changed && s.page == at.0 {
+            s.invalidate((X, top, W, ROW_H));
+        }
+    });
+}
+
+pub fn set_footer(page: usize, text: &str) {
     with(|s| {
         let Some(footer) = s.pages.get_mut(page).and_then(|p| p.footer.as_mut()) else {
             return;
         };
-        if footer.text != text || footer.warning != warning {
+        if footer.text != text {
             footer.text = text.to_string();
-            footer.warning = warning;
             let area = footer.area;
             if s.page == page {
                 s.invalidate(area);

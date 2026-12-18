@@ -26,6 +26,8 @@ pub struct Settings {
 pub enum Event {
     NeedInput,
     HaveOutput,
+    /// The answer to [`Encoder::no_more`]: nothing is left inside.
+    Finished,
     Other,
 }
 
@@ -127,6 +129,34 @@ impl Encoder {
         }
     }
 
+    /// The stream settings (SPS and PPS) as the encoder announces them, beside the video.
+    pub fn announced_settings(&self) -> Option<Vec<u8>> {
+        unsafe {
+            let output = self.mft.GetOutputCurrentType(0).ok()?;
+            let size = output.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER).ok()?;
+            let mut settings = vec![0; size as usize];
+            output
+                .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut settings, None)
+                .ok()?;
+            Some(settings)
+        }
+    }
+
+    /// Tells the encoder that no more pictures come. It gives back the ones it holds, then
+    /// sends [`Event::Finished`].
+    pub fn no_more(&self) -> Result<()> {
+        unsafe {
+            self.mft
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0)?;
+            self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0)
+        }
+    }
+
+    /// Only after [`Event::Finished`]: lets go of what it needed for encoding.
+    pub fn end(&self) -> Result<()> {
+        unsafe { self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0) }
+    }
+
     /// Only after an [`Event::HaveOutput`].
     pub fn pull(&self) -> Result<Option<Packet>> {
         pull(&self.mft, self.provides_samples, Kind::Video)
@@ -196,6 +226,8 @@ pub fn next_event(events: &IMFMediaEventGenerator) -> Result<Event> {
         Ok(Event::NeedInput)
     } else if kind == METransformHaveOutput.0 {
         Ok(Event::HaveOutput)
+    } else if kind == METransformDrainComplete.0 {
+        Ok(Event::Finished)
     } else if kind == MEError.0 {
         Err(E_FAIL.into())
     } else {

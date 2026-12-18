@@ -165,26 +165,6 @@ impl<'a> Canvas<'a> {
         let area = Area::new(cx - radius, cy - radius, radius * 2.0, radius * 2.0);
         self.rounded(area, radius, colour);
     }
-
-    /// A square picture of `size` pixels in `0xAARRGGBB`, colours not multiplied by alpha.
-    pub fn picture(&mut self, x: i32, y: i32, size: u32, pixels: &[u32]) {
-        let size = size as i32;
-        for row in 0..size {
-            for column in 0..size {
-                let source = pixels[(row * size + column) as usize];
-                let alpha = (source >> 24) as f32 / 255.0;
-                let (cx, cy) = (x + column - self.origin.0, y + row - self.origin.1);
-                let inside = (0..self.width).contains(&cx) && (0..self.height).contains(&cy);
-                if alpha <= 0.0 || !inside {
-                    continue;
-                }
-                let pixel = &mut self.pixels[(cy * self.width + cx) as usize];
-                *pixel = Rgb::unpacked(source)
-                    .over(Rgb::unpacked(*pixel), alpha)
-                    .packed();
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -276,20 +256,6 @@ mod tests {
         assert_eq!(c.get(3, 10), Some(RED));
         assert_eq!(c.get(4, 10), Some(WHITE));
         assert_eq!(c.get(10, 10), Some(WHITE));
-    }
-
-    #[test]
-    fn a_picture_blends_by_its_own_alpha() {
-        let mut pixels = Vec::new();
-        let mut c = canvas(&mut pixels, 4);
-        let picture = [0xFF_000000, 0x80_000000, 0x00_000000, 0xFF_C8281E];
-        c.picture(1, 1, 2, &picture);
-        assert_eq!(c.get(1, 1), Some(Rgb(0, 0, 0)));
-        assert_eq!(c.get(2, 1), Some(Rgb(127, 127, 127)));
-        assert_eq!(c.get(1, 2), Some(WHITE));
-        assert_eq!(c.get(2, 2), Some(RED));
-        c.picture(3, 3, 2, &picture);
-        assert_eq!(c.get(3, 3), Some(Rgb(0, 0, 0)), "partly off the canvas");
     }
 
     #[test]

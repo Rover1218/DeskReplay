@@ -14,6 +14,7 @@ pub mod verify;
 pub mod wgc;
 
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_LITE, MFShutdown, MFStartup};
+use windows::Win32::Media::{TIMERR_NOERROR, timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::Result;
@@ -104,6 +105,32 @@ pub fn keep_full_speed() -> Result<()> {
     }
 }
 
+/// Windows' clock ticks every 1 ms instead of every 15.6 ms while this exists.
+///
+/// Intel's encoder waits on that clock: with the usual ticks each picture took it about
+/// 31 ms, so 60 FPS became 32. Letting it queue pictures also cured that, but held 12 MB
+/// more in RAM.
+pub struct FastClock(());
+
+impl FastClock {
+    /// `None` when the usual clock is enough (up to 30 FPS) or Windows refuses.
+    pub fn for_fps(fps: u32) -> Option<Self> {
+        // SAFETY: takes no pointers; `drop` gives back what was asked for here.
+        let granted = || unsafe { timeBeginPeriod(CLOCK_MS) } == TIMERR_NOERROR;
+        (fps > USUAL_CLOCK_FPS && granted()).then_some(Self(()))
+    }
+}
+
+impl Drop for FastClock {
+    fn drop(&mut self) {
+        // SAFETY: pairs with the successful `timeBeginPeriod` in `for_fps`.
+        unsafe { timeEndPeriod(CLOCK_MS) };
+    }
+}
+
+const CLOCK_MS: u32 = 1;
+const USUAL_CLOCK_FPS: u32 = 30;
+
 pub fn use_com() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 }
@@ -120,4 +147,15 @@ pub fn now() -> i64 {
     let mut raw = 0;
     let _ = unsafe { QueryPerformanceCounter(&mut raw) };
     from_qpc(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fast_clock_runs_only_above_30_fps() {
+        assert!(FastClock::for_fps(30).is_none());
+        assert!(FastClock::for_fps(60).is_some());
+    }
 }

@@ -41,6 +41,42 @@ pub fn parameters(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((find(SPS)?, find(PPS)?))
 }
 
+/// Gives every keyframe the stream settings (SPS and PPS). An encoder may send them only with
+/// its first picture, but a clip can start at any keyframe and needs them there.
+#[derive(Default)]
+pub struct SettingsKeeper {
+    last: Option<Vec<u8>>,
+}
+
+impl SettingsKeeper {
+    /// `announced` is asked only if no keyframe so far carried the settings. They go before
+    /// everything, even a delimiter, which `for_mp4` leaves out anyway.
+    pub fn complete(
+        &mut self,
+        keyframe: Vec<u8>,
+        announced: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        if let Some(found) = settings_only(&keyframe) {
+            self.last = Some(found);
+            return keyframe;
+        }
+        if self.last.is_none() {
+            self.last = announced().as_deref().and_then(settings_only);
+        }
+        match &self.last {
+            Some(settings) => [settings.as_slice(), &keyframe].concat(),
+            None => keyframe,
+        }
+    }
+}
+
+/// Just the SPS and PPS of `data`, each after a start code.
+fn settings_only(data: &[u8]) -> Option<Vec<u8>> {
+    const START: &[u8] = &[0, 0, 0, 1];
+    let (sps, pps) = parameters(data)?;
+    Some([START, &sps, START, &pps].concat())
+}
+
 /// The picture as MP4 stores it: each piece after its length. The settings (SPS and PPS)
 /// are left out unless `with_settings`: a clip that joins the output of two encoders needs
 /// them in every keyframe, because each encoder chooses its own.
@@ -89,6 +125,51 @@ mod tests {
                 0, 0, 0, 4, 0x67, 100, 0, 42, 0, 0, 0, 4, 0x68, 1, 2, 3, 0, 0, 0, 3, 0x65, 7, 8
             ]
         );
+    }
+
+    const BARE_KEY: &[u8] = &[0, 0, 0, 1, 0x65, 9, 9];
+
+    #[test]
+    fn a_keyframe_with_its_settings_stays_as_it_is() {
+        let mut keeper = SettingsKeeper::default();
+        assert_eq!(keeper.complete(KEY.to_vec(), || panic!("not needed")), KEY);
+    }
+
+    #[test]
+    fn later_keyframes_get_the_settings_of_the_first() {
+        let mut keeper = SettingsKeeper::default();
+        keeper.complete(KEY.to_vec(), || None);
+        let later = keeper.complete(BARE_KEY.to_vec(), || panic!("not needed"));
+        assert_eq!(parameters(&later), parameters(KEY));
+        assert!(later.ends_with(BARE_KEY));
+    }
+
+    #[test]
+    fn newer_settings_replace_the_ones_before() {
+        let newer = [
+            0, 0, 0, 1, 0x67, 9, 9, 9, 0, 0, 0, 1, 0x68, 8, 8, 8, 0, 0, 1, 0x65, 1,
+        ];
+        let mut keeper = SettingsKeeper::default();
+        keeper.complete(KEY.to_vec(), || None);
+        keeper.complete(newer.to_vec(), || None);
+        let later = keeper.complete(BARE_KEY.to_vec(), || None);
+        assert_eq!(parameters(&later), parameters(&newer));
+    }
+
+    #[test]
+    fn settings_the_encoder_only_announces_are_used() {
+        let mut keeper = SettingsKeeper::default();
+        let announced = [0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 0, 1, 0x68, 4, 5, 6];
+        let first = keeper.complete(BARE_KEY.to_vec(), || Some(announced.to_vec()));
+        assert_eq!(first, [&announced[..], BARE_KEY].concat());
+    }
+
+    #[test]
+    fn a_keyframe_stays_as_it_is_when_the_settings_are_unknown() {
+        let mut keeper = SettingsKeeper::default();
+        assert_eq!(keeper.complete(BARE_KEY.to_vec(), || None), BARE_KEY);
+        let rubbish = || Some(vec![1, 2, 3]);
+        assert_eq!(keeper.complete(BARE_KEY.to_vec(), rubbish), BARE_KEY);
     }
 
     #[test]

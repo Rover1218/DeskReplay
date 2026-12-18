@@ -4,6 +4,9 @@
 use windows::Graphics::Capture::GraphicsCaptureSession;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, LUID, RECT};
+use windows::Win32::Graphics::DXCore::{
+    DXCoreCreateAdapterFactory, IDXCoreAdapter, IDXCoreAdapterFactory, IsIntegrated,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
     IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
@@ -28,7 +31,8 @@ use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result};
 use super::encoder::hardware_encoder_names;
 use crate::plan::{Chip, Screen};
 
-/// Below this much memory of its own, a chip shares the PC's RAM.
+/// Below this much memory of its own, a chip probably shares the PC's RAM. Only used when
+/// Windows does not say, because AMD's built-in chips may set aside this much or more.
 const INTEGRATED_BELOW: usize = 512 * 1024 * 1024;
 
 pub fn luid_id(luid: LUID) -> i64 {
@@ -54,6 +58,26 @@ pub fn adapter(id: i64) -> Result<IDXGIAdapter1> {
     unsafe { factory.EnumAdapterByLuid(id_luid(id)) }
 }
 
+/// Whether the chip is built into the processor, as its driver tells Windows.
+fn built_in(luid: LUID) -> Option<bool> {
+    let mut built_in = 0u8;
+    // SAFETY: `IsIntegrated` is one C++ `bool`, a byte, which is what `built_in` holds.
+    unsafe {
+        let factory: IDXCoreAdapterFactory = DXCoreCreateAdapterFactory().ok()?;
+        let chip: IDXCoreAdapter = factory.GetAdapterByLuid(&luid).ok()?;
+        if !chip.IsPropertySupported(IsIntegrated) {
+            return None;
+        }
+        chip.GetProperty(
+            IsIntegrated,
+            size_of_val(&built_in),
+            (&raw mut built_in).cast(),
+        )
+        .ok()?;
+    }
+    Some(built_in != 0)
+}
+
 /// Every hardware graphics chip. Media Foundation must be started first.
 pub fn chips() -> Result<Vec<Chip>> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
@@ -76,7 +100,8 @@ pub fn chips() -> Result<Vec<Chip>> {
         chips.push(Chip {
             id,
             name: text(&desc.Description),
-            integrated: desc.DedicatedVideoMemory < INTEGRATED_BELOW,
+            integrated: built_in(desc.AdapterLuid)
+                .unwrap_or(desc.DedicatedVideoMemory < INTEGRATED_BELOW),
             game: game == Some(id),
             encoder: hardware_encoder_names(desc.AdapterLuid).into_iter().next(),
         });

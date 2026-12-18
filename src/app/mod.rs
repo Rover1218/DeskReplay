@@ -4,14 +4,19 @@
 //! All state lives in `APP` on the UI thread. It is only ever borrowed with `try_borrow_mut`
 //! and never across a menu, dialog or message box, because those run messages of their own.
 
+mod cliplist;
+mod combo;
 mod engine;
 mod look;
 mod report;
 mod scene;
+mod shortcut;
 mod snapshot;
 mod system;
+mod theme;
 mod tray;
 mod ui;
+mod when;
 mod window;
 
 use std::cell::{Cell, RefCell};
@@ -29,30 +34,51 @@ use deskreplay::win::{
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Graphics::Gdi::{HDC, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
-    INITCOMMONCONTROLSEX, InitCommonControlsEx, LVN_ENDLABELEDITW, LVN_ITEMCHANGED, LVN_KEYDOWN,
-    NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMHDR, NMLVDISPINFOW, NMLVKEYDOWN,
+    DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
-    VK_DELETE, VK_F2,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 use engine::{Engine, Notice, Status};
+use shortcut::modifiers;
 use tray::{Item, Light, Tray};
 use window::{Choices, MainWindow};
 
-const HOST_CLASS: PCWSTR = w!("DeskReplay.Host");
+/// The names that make the app one of a kind: the lock held while it runs, and the class of
+/// its hidden window.
+struct Names {
+    running: PCWSTR,
+    host: PCWSTR,
+}
+
+impl Names {
+    /// A test copy with its own home has other names, so it can run beside the everyday copy
+    /// and neither opens the other's window.
+    fn of_this_copy() -> Self {
+        if std::env::var_os("DESKREPLAY_HOME").is_some() {
+            Self {
+                running: w!("Local\\DeskReplay.Running.Test"),
+                host: w!("DeskReplay.Host.Test"),
+            }
+        } else {
+            Self {
+                running: w!("Local\\DeskReplay.Running"),
+                host: w!("DeskReplay.Host"),
+            }
+        }
+    }
+}
+
 /// A second copy of the app asks the first one to show its window.
 const WM_SHOW: u32 = WM_APP + 4;
 const TICK: usize = 1;
@@ -81,6 +107,8 @@ const PBT_APMRESUMESUSPEND: u32 = 7;
 const PBT_APMRESUMEAUTOMATIC: u32 = 18;
 const SETTLE_AFTER_WAKE: Duration = Duration::from_secs(3);
 const SETTLE_AFTER_DISPLAY_CHANGE: Duration = Duration::from_secs(2);
+/// How often hotkeys another program holds are asked for again.
+const KEYS_RETRY: Duration = Duration::from_secs(5);
 /// A 5-minute clip at a high bit rate takes a while to copy out of the buffer.
 const LONGEST_QUIT_WAIT: Duration = Duration::from_secs(60);
 
@@ -97,9 +125,10 @@ struct App {
     tip: String,
     window: Option<MainWindow>,
     settings_path: PathBuf,
-    key_problems: Vec<String>,
+    keys: Keys,
+    keys_tried: Instant,
     last_problem: Option<String>,
-    reports: (Sender<String>, Receiver<String>),
+    reports: (Sender<Vec<report::Section>>, Receiver<Vec<report::Section>>),
     report_running: bool,
     told_about_tray: bool,
     /// The last program the user was in (process id, name), for naming clips saved from the
@@ -107,6 +136,17 @@ struct App {
     last_app: (u32, Option<detect::App>),
     /// The clip being renamed, kept by path because the list can refill during the edit.
     renaming: Option<PathBuf>,
+}
+
+/// What came of asking Windows for the hotkeys.
+#[derive(Default, PartialEq)]
+struct Keys {
+    /// The ones this app has.
+    own: Vec<Hotkey>,
+    /// What went wrong, in words.
+    problems: Vec<String>,
+    /// Another program holds at least one, so asking again later may help.
+    taken: bool,
 }
 
 thread_local! {
@@ -147,9 +187,10 @@ pub fn run() -> i32 {
         .map(PathBuf::from);
 
     // One copy at a time; a second start shows the first one's window.
-    let _single = unsafe { CreateMutexW(None, true, w!("Local\\DeskReplay.Running")) };
+    let names = Names::of_this_copy();
+    let _single = unsafe { CreateMutexW(None, true, names.running) };
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        if let Ok(host) = unsafe { FindWindowW(HOST_CLASS, PCWSTR::null()) } {
+        if let Ok(host) = unsafe { FindWindowW(names.host, PCWSTR::null()) } {
             let _ = unsafe { PostMessageW(Some(host), WM_SHOW, WPARAM(0), LPARAM(0)) };
         }
         return 0;
@@ -157,7 +198,7 @@ pub fn run() -> i32 {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let controls = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES,
+        dwICC: ICC_BAR_CLASSES | ICC_STANDARD_CLASSES,
     };
     let _ = unsafe { InitCommonControlsEx(&controls) };
     let _media = match MediaFoundation::start() {
@@ -167,7 +208,7 @@ pub fn run() -> i32 {
             None
         }
     };
-    let Some(host) = create_host() else {
+    let Some(host) = create_host(names.host) else {
         system::log("the app's hidden window could not be made");
         ui::tell(
             HWND(std::ptr::null_mut()),
@@ -177,7 +218,7 @@ pub fn run() -> i32 {
         return 1;
     };
     start_app(host);
-    if snapshot_dir.is_some() {
+    if snapshot_dir.is_some() || args.iter().any(|a| a == "--off-screen") {
         // Off screen and without the focus, so a game being played is not disturbed.
         open_window_quietly();
     } else if !background {
@@ -192,11 +233,11 @@ pub fn run() -> i32 {
     0
 }
 
-fn create_host() -> Option<HWND> {
+fn create_host(class_name: PCWSTR) -> Option<HWND> {
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(host_proc),
-        lpszClassName: HOST_CLASS,
+        lpszClassName: class_name,
         ..Default::default()
     };
     unsafe { RegisterClassExW(&class) };
@@ -211,7 +252,7 @@ fn create_host() -> Option<HWND> {
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            HOST_CLASS,
+            class_name,
             w!("DeskReplay"),
             WS_OVERLAPPED,
             0,
@@ -232,7 +273,7 @@ fn start_app(host: HWND) {
     let path = settings_path();
     let mut settings = Settings::load(&path);
     settings.start_with_windows = system::starts_with_windows();
-    let key_problems = register_hotkeys(host, &settings);
+    let keys = register_hotkeys(host, &settings);
     let mut tray = Tray::new(host, unsafe { GetSystemMetrics(SM_CXSMICON) });
     let tip = "DeskReplay: starting".to_string();
     tray.add(Light::Paused, &tip);
@@ -245,7 +286,8 @@ fn start_app(host: HWND) {
         tip,
         window: None,
         settings_path: path,
-        key_problems,
+        keys,
+        keys_tried: Instant::now(),
         last_problem: None,
         reports: channel(),
         report_running: false,
@@ -259,7 +301,7 @@ fn start_app(host: HWND) {
         warnings
             .push("DeskReplay closed unexpectedly last time. It is recording again.".to_string());
     }
-    warnings.extend(app.key_problems.iter().cloned());
+    warnings.extend(app.keys.problems.iter().cloned());
     if !warnings.is_empty() {
         app.tray.balloon("DeskReplay", &warnings.join("\n"), true);
     }
@@ -284,8 +326,17 @@ fn message_loop() {
     }
 }
 
-/// Registers the three hotkeys; returns what went wrong, in words.
-fn register_hotkeys(host: HWND, s: &Settings) -> Vec<String> {
+/// Lets go of the hotkeys and asks Windows for the ones in `s`.
+fn register_hotkeys(host: HWND, s: &Settings) -> Keys {
+    // All let go first, so two hotkeys can swap keys.
+    for id in [HOTKEY_SAVE, HOTKEY_PAUSE, HOTKEY_MIC] {
+        let _ = unsafe { UnregisterHotKey(Some(host), id) };
+    }
+    ask_for_hotkeys(host, s, &[])
+}
+
+/// Asks Windows for the hotkeys in `s`, leaving alone the ones this app has already.
+fn ask_for_hotkeys(host: HWND, s: &Settings, have: &[Hotkey]) -> Keys {
     let keys = [
         (HOTKEY_SAVE, s.save_hotkey, "saving a clip"),
         (HOTKEY_PAUSE, s.pause_hotkey, "pausing"),
@@ -293,8 +344,8 @@ fn register_hotkeys(host: HWND, s: &Settings) -> Vec<String> {
     ];
     let mut problems = Vec::new();
     let mut used: Vec<Hotkey> = Vec::new();
+    let mut taken = false;
     for (id, key, what) in keys {
-        let _ = unsafe { UnregisterHotKey(Some(host), id) };
         if !key.is_set() {
             continue;
         }
@@ -313,26 +364,24 @@ fn register_hotkeys(host: HWND, s: &Settings) -> Vec<String> {
             ));
             continue;
         }
-        let mut modifiers = MOD_NOREPEAT;
-        for (on, flag) in [
-            (key.ctrl, MOD_CONTROL),
-            (key.shift, MOD_SHIFT),
-            (key.alt, MOD_ALT),
-        ] {
-            if on {
-                modifiers |= flag;
-            }
-        }
-        if unsafe { RegisterHotKey(Some(host), id, modifiers, u32::from(key.key)) }.is_ok() {
+        let mine = have.contains(&key)
+            || unsafe { RegisterHotKey(Some(host), id, modifiers(key), u32::from(key.key)) }
+                .is_ok();
+        if mine {
             used.push(key);
         } else {
+            taken = true;
             problems.push(format!(
                 "{} is taken by another program, so {what} has no hotkey.",
                 key.text()
             ));
         }
     }
-    problems
+    Keys {
+        own: used,
+        problems,
+        taken,
+    }
 }
 
 fn light(status: &Status) -> Light {
@@ -361,6 +410,21 @@ impl App {
         format!("DeskReplay: {state}{saving}")
     }
 
+    /// Asks again for hotkeys another program held, in case it has let them go: after the
+    /// shortcut is changed in NVIDIA's overlay, for example.
+    fn retry_hotkeys(&mut self) {
+        let due = self.keys_tried.elapsed() >= KEYS_RETRY;
+        if !self.keys.taken || !due || shortcut::is_listening() {
+            return;
+        }
+        self.keys_tried = Instant::now();
+        let keys = ask_for_hotkeys(self.host, &self.engine.settings, &self.keys.own);
+        if keys != self.keys {
+            system::log("the hotkeys this app has changed");
+            self.keys = keys;
+        }
+    }
+
     /// Brings the tray icon and the open window up to date.
     fn refresh(&mut self) {
         let tip = self.tray_tip();
@@ -371,9 +435,8 @@ impl App {
         if matches!(self.engine.status, Status::Recording) {
             self.last_problem = None;
         }
-        let problem_keys = !self.key_problems.is_empty();
         if let Some(window) = &mut self.window {
-            window.refresh_status(&self.engine, problem_keys);
+            window.refresh_status(&self.engine, &self.keys.own);
         }
     }
 
@@ -437,7 +500,7 @@ impl App {
         }
         let keys = |s: &Settings| (s.save_hotkey, s.pause_hotkey, s.mic_hotkey);
         if keys(&new) != keys(&old) {
-            self.key_problems = register_hotkeys(self.host, &new);
+            self.keys = register_hotkeys(self.host, &new);
         }
         let folder_changed = new.clips_folder != old.clips_folder;
         self.engine.apply(new);
@@ -445,7 +508,7 @@ impl App {
         let folder = self.engine.clips_folder();
         if let Some(window) = &mut self.window {
             window.load(&self.engine.settings);
-            window.set_key_problems(&self.key_problems);
+            window.refresh_keys(&self.engine.settings, &self.keys.own);
             if folder_changed {
                 window.refresh_clips(&folder, None);
             }
@@ -654,7 +717,7 @@ unsafe extern "system" fn host_proc(
         WM_TIMER if wparam.0 == SNAPSHOT_TIMER => snapshot_step(hwnd),
         engine::WM_ENGINE => tick(false),
         tray::WM_TRAY => on_tray(hwnd, lparam),
-        WM_HOTKEY => on_hotkey(wparam.0 as i32, lparam),
+        WM_HOTKEY => on_hotkey(wparam.0 as i32),
         WM_SHOW => open_window(0),
         window::WM_REPORT => report_done(),
         WM_POWERBROADCAST => {
@@ -684,6 +747,7 @@ fn tick(timer: bool) {
         }
         if timer {
             app.note_foreground(false);
+            app.retry_hotkeys();
         }
         let mut notices = app.engine.events();
         if timer {
@@ -742,24 +806,9 @@ fn show_menu(host: HWND) {
     with_app(App::refresh);
 }
 
-fn on_hotkey(id: i32, lparam: LPARAM) {
-    // While a hotkey box has the focus, the keys pressed are being chosen, not used.
-    let focus = unsafe { GetFocus() };
-    let chosen = with_app(|app| {
-        app.window
-            .as_ref()
-            .is_some_and(|w| w.hotkey_boxes().contains(&focus))
-    });
-    if chosen == Some(true) {
-        let modifiers = (lparam.0 & 0xFFFF) as u32;
-        let key = Hotkey {
-            ctrl: modifiers & MOD_CONTROL.0 != 0,
-            shift: modifiers & MOD_SHIFT.0 != 0,
-            alt: modifiers & MOD_ALT.0 != 0,
-            key: ((lparam.0 >> 16) & 0xFFFF) as u16,
-        };
-        ui::set_hotkey(focus, key);
-        settings_changed();
+fn on_hotkey(id: i32) {
+    // While a box listens for new keys, they are being chosen, not used.
+    if shortcut::is_listening() {
         return;
     }
     with_app(|app| {
@@ -840,9 +889,9 @@ fn start_report() {
 fn report_done() {
     with_app(|app| {
         app.report_running = false;
-        while let Ok(text) = app.reports.1.try_recv() {
-            if let Some(window) = &app.window {
-                ui::set_text(window.report, &text);
+        while let Ok(sections) = app.reports.1.try_recv() {
+            if app.window.is_some() {
+                scene::set_report(window::PAGE_PC, &sections);
             }
         }
     });
@@ -905,6 +954,8 @@ fn make_window(page: usize) -> Option<HWND> {
         }
         return None;
     }
+    // Windows may have gone dark or light while no window was open to hear of it.
+    theme::reload();
     let settings = with_app(|app| app.engine.settings.clone())?;
     let found = Choices {
         screens: detect::screens().unwrap_or_default(),
@@ -925,7 +976,7 @@ fn make_window(page: usize) -> Option<HWND> {
         };
         let folder = app.engine.clips_folder();
         window.refresh_clips(&folder, None);
-        window.set_key_problems(&app.key_problems);
+        window.refresh_keys(&app.engine.settings, &app.keys.own);
         window.select_page(page);
         app.window = Some(window);
         app.tip.clear();
@@ -1012,13 +1063,28 @@ unsafe extern "system" fn window_proc(
         }
         WM_COMMAND => {
             let control = HWND(lparam.0 as *mut _);
-            if (wparam.0 >> 16) as u32 == BN_CLICKED && !control.is_invalid() {
-                look::flip(control);
-            }
-            on_command((wparam.0 & 0xFFFF) as i32);
+            let (id, code) = ((wparam.0 & 0xFFFF) as i32, (wparam.0 >> 16) as u32);
+            on_control(id, code, control);
             return LRESULT(0);
         }
         WM_HSCROLL => settings_changed(),
+        WM_MOUSEWHEEL => {
+            let notch = i32::from((wparam.0 >> 16) as u16 as i16);
+            if scene::scroll(-notch * WHEEL_STEP / 120) {
+                return LRESULT(0);
+            }
+        }
+        // Windows changed its settings, perhaps dark or light, or the accent colour.
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED if theme::reload() => {
+            theme::style_window(hwnd, &theme::current());
+            scene::retheme();
+            let all = RDW_INVALIDATE | RDW_ALLCHILDREN;
+            let _ = unsafe { RedrawWindow(Some(hwnd), None, None, all) };
+        }
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => {
+            combo::close();
+            shortcut::stop();
+        }
         WM_NOTIFY => {
             // SAFETY: for WM_NOTIFY, lparam points at an NMHDR (or a larger struct starting with one)
             // that stays valid for the duration of this call.
@@ -1030,6 +1096,69 @@ unsafe extern "system" fn window_proc(
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// How far one notch of the wheel scrolls This PC, in 96-dpi units.
+const WHEEL_STEP: i32 = 60;
+
+/// For WM_COMMAND: `code` says what happened to the control, 0 for a click or a menu item.
+fn on_control(id: i32, code: u32, control: HWND) {
+    if id == window::ID_LIST {
+        on_clips(code);
+        return;
+    }
+    let kind = (!control.is_invalid())
+        .then(|| look::kind(control))
+        .flatten();
+    match (kind, code) {
+        // A click opens a drop-down or starts listening; the choice comes as `CHANGED`.
+        (Some(look::Kind::Combo), BN_CLICKED) => combo::toggle(control),
+        (Some(look::Kind::Shortcut), BN_CLICKED) => {
+            if !shortcut::listen(control) {
+                let text = "Windows did not let DeskReplay listen for the keys. Please try again.";
+                ui::tell(MAIN.get(), "Hotkeys", text);
+            }
+        }
+        (Some(look::Kind::Combo | look::Kind::Shortcut), ui::CHANGED) => on_command(id),
+        (_, BN_CLICKED) => {
+            look::flip(control);
+            on_command(id);
+        }
+        _ => {}
+    }
+}
+
+/// What happened in the list of clips.
+fn on_clips(code: u32) {
+    match code {
+        cliplist::SELECTED => {
+            with_app(|app| app.window.as_ref().map(MainWindow::refresh_clip_buttons));
+        }
+        cliplist::OPENED => play_selected(),
+        cliplist::DELETE => delete_selected(),
+        cliplist::RENAME => start_rename(),
+        cliplist::RENAMED => {
+            if let Some(name) = cliplist::take_renamed() {
+                rename(&name);
+            }
+            show_late_clips();
+        }
+        cliplist::CANCELLED => {
+            with_app(|app| app.renaming = None);
+            show_late_clips();
+        }
+        _ => {}
+    }
+}
+
+/// Shows clips saved while a name was being typed.
+fn show_late_clips() {
+    with_app(|app| {
+        let folder = app.engine.clips_folder();
+        if let Some(window) = &mut app.window {
+            window.catch_up(&folder);
+        }
+    });
 }
 
 fn on_command(id: i32) {
@@ -1075,43 +1204,14 @@ fn on_command(id: i32) {
 
 /// Safety: `lparam` must be the WM_NOTIFY parameter that `header` was read from.
 unsafe fn on_notify(header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
-    use window::{ID_LIST, ID_SLIDER_MIC, ID_SLIDER_SYSTEM};
-    match (header.idFrom as i32, header.code) {
-        (ID_SLIDER_SYSTEM | ID_SLIDER_MIC, NM_CUSTOMDRAW) => {
-            // SAFETY: NM_CUSTOMDRAW from a slider carries an NMCUSTOMDRAW.
-            let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-            return Some(look::draw_slider(draw, unsafe { GetDpiForSystem() }));
-        }
-        (ID_LIST, LVN_ITEMCHANGED) => {
-            with_app(|app| app.window.as_ref().map(MainWindow::refresh_clip_buttons));
-        }
-        (ID_LIST, NM_DBLCLK) => play_selected(),
-        (ID_LIST, LVN_KEYDOWN) => {
-            // SAFETY: LVN_KEYDOWN carries an NMLVKEYDOWN.
-            let key = unsafe { &*(lparam.0 as *const NMLVKEYDOWN) }.wVKey;
-            if key == VK_DELETE.0 {
-                delete_selected();
-            } else if key == VK_F2.0 {
-                start_rename();
-            }
-        }
-        (ID_LIST, LVN_ENDLABELEDITW) => {
-            // SAFETY: LVN_ENDLABELEDITW carries an NMLVDISPINFOW; pszText is null when cancelled.
-            let info = unsafe { &*(lparam.0 as *const NMLVDISPINFOW) };
-            let text = (!info.item.pszText.is_null())
-                .then(|| unsafe { info.item.pszText.to_string() }.ok())
-                .flatten();
-            match text {
-                Some(text) => rename(&text),
-                None => {
-                    with_app(|app| app.renaming = None);
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        _ => {}
+    use window::{ID_SLIDER_MIC, ID_SLIDER_SYSTEM};
+    let slider = matches!(header.idFrom as i32, ID_SLIDER_SYSTEM | ID_SLIDER_MIC);
+    if !slider || header.code != NM_CUSTOMDRAW {
+        return None;
     }
-    None
+    // SAFETY: NM_CUSTOMDRAW from a slider carries an NMCUSTOMDRAW.
+    let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+    Some(look::draw_slider(draw, unsafe { GetDpiForSystem() }))
 }
 
 /// Shows a page picked in the side menu; This PC looks at the PC afresh.
@@ -1131,6 +1231,7 @@ fn sync_dirty(app: &mut App) {
     let Some(window) = &app.window else { return };
     let chosen = window.read(&app.engine.settings);
     window.refresh_derived(&chosen);
+    window.refresh_keys(&chosen, &app.keys.own);
     window.set_dirty(chosen != app.engine.settings);
 }
 
@@ -1155,15 +1256,14 @@ fn with_selected(f: impl FnOnce(&Path)) {
 }
 
 fn start_rename() {
-    let target = with_app(|app| {
-        let window = app.window.as_ref()?;
-        let row = window.list.selected()?;
-        app.renaming = Some(window.clips.get(row)?.path.clone());
-        Some((window.list.0, row))
+    let path = with_app(|app| {
+        let path = app.window.as_ref()?.selected_clip()?.path.clone();
+        app.renaming = Some(path.clone());
+        Some(path)
     })
     .flatten();
-    if let Some((list, row)) = target {
-        ui::List(list).edit(row);
+    if path.is_some() {
+        cliplist::start_rename();
     }
 }
 

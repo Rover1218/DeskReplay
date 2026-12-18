@@ -118,7 +118,7 @@ fn main() -> windows::core::Result<()> {
                     inside.pop_front();
                 }
             }
-            Event::Other => {}
+            Event::Finished | Event::Other => {}
         }
         if matches!(got, 1 | 300 | 1200 | 2400) && inside.len() < 99 {
             show(&format!("{got} pictures encoded"), Some(&gpu));

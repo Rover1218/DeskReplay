@@ -185,8 +185,6 @@ pub struct Engine {
     saving: Vec<PathBuf>,
     /// `None` until the first check. (`Instant::now() - 30 s` can fail just after boot.)
     disk_checked: Option<Instant>,
-    /// When the recording that can be saved began, across moves between chips.
-    recording_since: Option<Instant>,
     /// Recording from before moves to the other chip, oldest first.
     earlier: Vec<Earlier>,
     /// The recording on the chip being left and its plan, until the new one has its first
@@ -226,7 +224,6 @@ impl Engine {
             asleep: false,
             saving: Vec::new(),
             disk_checked: None,
-            recording_since: None,
             earlier: Vec::new(),
             outgoing: None,
             switching: None,
@@ -253,15 +250,6 @@ impl Engine {
 
     pub fn is_saving(&self) -> bool {
         !self.saving.is_empty()
-    }
-
-    /// Seconds of recording that could be saved right now.
-    pub fn kept_seconds(&self) -> u64 {
-        let keep = u64::from(self.settings.keep_minutes) * 60;
-        match (&self.running, self.recording_since) {
-            (Some(_), Some(since)) => since.elapsed().as_secs().min(keep),
-            _ => 0,
-        }
     }
 
     /// New pictures in the last second: about the frame rate while something moves.
@@ -535,7 +523,6 @@ impl Engine {
         self.last_store = None;
         self.earlier.clear();
         self.status = Status::Recording;
-        self.recording_since = Some(Instant::now());
         self.running = Some(Running::new(started.recorder, started.dir));
     }
 

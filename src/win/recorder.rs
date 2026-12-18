@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, E_FAIL};
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
@@ -24,8 +24,9 @@ use super::encoder::{self, Encoder, Event, Settings};
 use super::gpu::{Converter, Gpu};
 use super::synthetic::Synthetic;
 use super::wgc::Wgc;
-use super::{AnyThread, now, use_com};
+use super::{AnyThread, FastClock, now, use_com};
 use crate::buffer::{BufferWriter, Format};
+use crate::h264::SettingsKeeper;
 use crate::pacer::{Grid, Pacer};
 use crate::packet::TICKS_PER_SECOND;
 
@@ -101,6 +102,8 @@ pub struct Recorder {
     pub encoder: String,
     /// What Windows said about the yellow border, when it applies.
     pub border: Arc<Mutex<String>>,
+    /// Keeps the encoder up at 60 FPS.
+    _clock: Option<FastClock>,
 }
 
 impl Recorder {
@@ -142,6 +145,7 @@ impl Recorder {
             counters: Arc::default(),
             encoder: encoder.name.clone(),
             border: Arc::default(),
+            _clock: FastClock::for_fps(options.fps),
         };
         recorder.listen_to_encoder(events);
         let (store, counters) = (recorder.store.clone(), recorder.counters.clone());
@@ -263,6 +267,8 @@ impl Recorder {
     }
 }
 
+/// The longest wait for the encoder's last pictures. They take about 30 ms.
+const FINISH_TIMEOUT: Duration = Duration::from_secs(1);
 /// The longest wait for the capture to start before giving up.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -299,13 +305,16 @@ impl EncodeJob {
         let mut inside = VecDeque::new();
         let mut wanted = 0u32;
         let mut last_key: Option<i64> = None;
+        let mut settings = SettingsKeeper::default();
         while let Ok(message) = self.inbox.recv() {
             match message {
                 Message::Stop | Message::CaptureEnded => break,
                 Message::Picture { slot, time } => waiting.push_back((slot, time)),
                 Message::Encoder(Event::NeedInput) => wanted += 1,
-                Message::Encoder(Event::HaveOutput) => self.store_output(&mut inside)?,
-                Message::Encoder(Event::Other) => {}
+                Message::Encoder(Event::HaveOutput) => {
+                    self.store_output(&mut inside, &mut settings)?
+                }
+                Message::Encoder(Event::Finished | Event::Other) => {}
             }
             while wanted > 0 {
                 let Some((slot, time)) = waiting.pop_front() else {
@@ -323,11 +332,43 @@ impl EncodeJob {
                 wanted -= 1;
             }
         }
-        Ok(())
+        if last_key.is_none() {
+            // It was never given a picture.
+            return Ok(());
+        }
+        self.finish(&mut inside, &mut settings)
     }
 
-    fn store_output(&self, inside: &mut VecDeque<(usize, i64)>) -> Outcome {
-        let Some(packet) = self.encoder.pull().map_err(because("receiving video"))? else {
+    /// Takes out the pictures still in the encoder and waits until it says it has finished.
+    /// NVIDIA's crashed the whole program about one time in five when it was shut down with a
+    /// picture inside, and one time in a hundred when only the last picture was waited for.
+    fn finish(
+        &self,
+        inside: &mut VecDeque<(usize, i64)>,
+        settings: &mut SettingsKeeper,
+    ) -> Outcome {
+        self.encoder
+            .no_more()
+            .map_err(because("finishing the video"))?;
+        let until = Instant::now() + FINISH_TIMEOUT;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.inbox.recv_timeout(left) {
+                Ok(Message::Encoder(Event::HaveOutput)) => self.store_output(inside, settings)?,
+                Ok(Message::Encoder(Event::Finished)) => break,
+                Ok(_) => {}
+                Err(_) => return Err("the encoder did not finish in time".into()),
+            }
+        }
+        self.encoder.end().map_err(because("finishing the video"))
+    }
+
+    fn store_output(
+        &self,
+        inside: &mut VecDeque<(usize, i64)>,
+        settings: &mut SettingsKeeper,
+    ) -> Outcome {
+        let Some(mut packet) = self.encoder.pull().map_err(because("receiving video"))? else {
             return Ok(());
         };
         if let Some((slot, sent)) = inside.pop_front() {
@@ -338,6 +379,9 @@ impl EncodeJob {
             let _ = self.free.send(slot);
         }
         self.counters.encoded.fetch_add(1, Ordering::Relaxed);
+        if packet.key {
+            packet.data = settings.complete(packet.data, || self.encoder.announced_settings());
+        }
         lock(&self.store)
             .push(&packet)
             .map_err(because("writing the buffer"))
