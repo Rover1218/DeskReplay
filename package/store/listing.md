@@ -15,8 +15,7 @@ texts as they are.
 
 ## Pricing and availability
 
-Leave everything as it is, and choose the **Base price** you want. Nothing in the
-listing, the pictures or the film says a price.
+Set **Base price** to **Free**, and leave everything else as it is.
 
 ## Properties
 
