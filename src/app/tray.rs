@@ -1,4 +1,4 @@
-//! The icon next to the clock: its colour shows the state, its menu saves clips.
+//! The icon next to the clock: its dot's colour shows the state, its menu saves clips.
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -30,16 +30,17 @@ pub enum Light {
 impl Light {
     fn colour(self) -> (u8, u8, u8) {
         match self {
-            Self::Recording => (232, 46, 46),
-            Self::Paused => (140, 140, 140),
-            Self::Problem => (240, 165, 0),
+            Self::Recording => deskreplay::icon::RED,
+            Self::Paused => deskreplay::icon::GREY,
+            Self::Problem => deskreplay::icon::AMBER,
         }
     }
 }
 
-/// A round icon of `size` pixels, smooth at the edge.
-pub fn dot(light: Light, size: i32) -> Option<HICON> {
-    let (r, g, b) = light.colour();
+/// The app's icon at exactly `size` pixels, its dot showing `light`. Drawn at the size it is
+/// shown, never shrunk from a bigger one, so it stays sharp.
+pub fn icon(light: Light, size: i32) -> Option<HICON> {
+    let size = size.clamp(8, 256);
     let header = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: size,
@@ -53,32 +54,15 @@ pub fn dot(light: Light, size: i32) -> Option<HICON> {
         bmiHeader: header,
         ..Default::default()
     };
+    let drawn = deskreplay::icon::pixels(size as u32, light.colour());
     unsafe {
         let screen = GetDC(None);
         let mut bits = std::ptr::null_mut();
         let colour = CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0);
         ReleaseDC(None, screen);
         let colour: HBITMAP = colour.ok()?;
-        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (size * size) as usize);
-        let centre = size as f32 / 2.0;
-        let radius = size as f32 * 0.40;
-        let ring = size as f32 * 0.47;
-        for y in 0..size {
-            for x in 0..size {
-                let d =
-                    ((x as f32 + 0.5 - centre).powi(2) + (y as f32 + 0.5 - centre).powi(2)).sqrt();
-                // A light ring keeps the dot visible on a dark taskbar.
-                let (alpha, (pr, pg, pb)) = if d <= radius + 0.5 {
-                    ((radius + 0.5 - d).clamp(0.0, 1.0), (r, g, b))
-                } else {
-                    ((ring + 0.5 - d).clamp(0.0, 1.0) * 0.9, (255, 255, 255))
-                };
-                let a = (alpha * 255.0) as u32;
-                let premultiply = |c: u8| u32::from(c) * a / 255;
-                pixels[(y * size + x) as usize] =
-                    (a << 24) | (premultiply(pr) << 16) | (premultiply(pg) << 8) | premultiply(pb);
-            }
-        }
+        // SAFETY: the section holds size × size 32-bit pixels until DeleteObject below.
+        std::slice::from_raw_parts_mut(bits.cast::<u32>(), drawn.len()).copy_from_slice(&drawn);
         let mask = CreateBitmap(size, size, 1, 1, None);
         let icon = CreateIconIndirect(&ICONINFO {
             fIcon: true.into(),
@@ -106,7 +90,7 @@ pub struct Tray {
 
 impl Tray {
     pub fn new(window: HWND, size: i32) -> Self {
-        let icons = [Light::Recording, Light::Paused, Light::Problem].map(|l| dot(l, size));
+        let icons = [Light::Recording, Light::Paused, Light::Problem].map(|l| icon(l, size));
         Self {
             window,
             icons,

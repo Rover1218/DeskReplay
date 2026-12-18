@@ -1,35 +1,56 @@
-//! The main window: the state and save buttons on top, then clips and settings in tabs.
-//! It is only built while open, so it costs no memory the rest of the time.
+//! The main window, in the style of Windows 11's Settings: a side menu of pages, with the
+//! state and the save button on Home. Its controls are Windows' own; everything around them
+//! is drawn by `scene`. It is only built while open, so it costs no memory the rest of the
+//! time.
 
 use std::path::PathBuf;
 
 use deskreplay::library::{self, ClipFile, length_text, size_text};
 use deskreplay::plan::{Chip, Method, Plan, Screen};
 use deskreplay::settings::{
-    CLIP_CHOICES, CaptureChoice, ChipChoice, FPS_CHOICES, HEIGHT_CHOICES, KEEP_CHOICES,
-    MAX_MIC_VOLUME, MAX_SYSTEM_VOLUME, Quality, Settings,
+    CaptureChoice, ChipChoice, FPS_CHOICES, HEIGHT_CHOICES, KEEP_CHOICES, MAX_MIC_VOLUME,
+    MAX_SYSTEM_VOLUME, Quality, Settings,
 };
 use deskreplay::win::audio::Device;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, DeleteObject, HBRUSH, HFONT};
-use windows::Win32::UI::Controls::{
-    TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, WC_TABCONTROLW,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_COLOR, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PWSTR, w};
+use windows::core::w;
 
 use super::engine::{Engine, Status};
-use super::tray::{Light, dot};
-use super::ui::{self, Align, Builder, List, send};
+use super::look::{self, Fonts, Kind, scale};
+use super::scene::{
+    self, At, CARD_GAP, CLIP_BUTTONS_Y, CLIPS, CLIPS_HEADING, Card, Footer, HEADING_H, HEIGHT,
+    HERO, LIST, NAV_W, PAD, Page, ROW_H, Row, SIDE_W, SIDE_X, TOP, Tone, W, WIDTH, X,
+};
+use super::ui::{self, Align, Builder, List};
 
 pub const WM_REPORT: u32 = WM_APP + 10;
-/// The "This PC" page.
-pub const PAGE_PC: usize = 4;
 
-pub const ID_SAVE: [i32; 4] = [1001, 1002, 1003, 1004];
+pub const PAGE_HOME: usize = 0;
+pub const PAGE_VIDEO: usize = 1;
+pub const PAGE_SOUND: usize = 2;
+pub const PAGE_KEYS: usize = 3;
+pub const PAGE_SAVING: usize = 4;
+pub const PAGE_PC: usize = 5;
+/// The side menu: names and icons from the Segoe icon font.
+const NAV: [(&str, char); 6] = [
+    ("Home", '\u{E80F}'),
+    ("Video", '\u{E714}'),
+    ("Sound", '\u{E767}'),
+    ("Hotkeys", '\u{E765}'),
+    ("Saving", '\u{E8B7}'),
+    ("This PC", '\u{E7F4}'),
+];
+const QUIT_GLYPH: char = '\u{E7E8}';
+const FOLDER_GLYPH: char = '\u{E838}';
+
+pub const ID_SAVE: i32 = 1001;
 pub const ID_PAUSE: i32 = 1010;
-pub const ID_TABS: i32 = 1020;
+/// The side menu's items: one id per page, from this one.
+pub const ID_NAV: i32 = 1020;
 pub const ID_LIST: i32 = 1100;
 pub const ID_PLAY: i32 = 1101;
 pub const ID_SHOW: i32 = 1102;
@@ -44,79 +65,27 @@ pub const ID_REFRESH: i32 = 1501;
 pub const ID_APPLY: i32 = 1600;
 pub const ID_UNDO: i32 = 1601;
 pub const ID_QUIT: i32 = 1602;
-/// Any setting control; changes to it enable Apply.
+/// Any setting control; changes to it offer Apply.
 pub const ID_SETTING: i32 = 1700;
 
-const WIDTH: i32 = 800;
-const HEIGHT: i32 = 640;
-const TAB_TOP: i32 = 132;
-const TAB_HEIGHT: i32 = 30;
-const PAGE_TOP: i32 = TAB_TOP + 48;
-const BOTTOM: i32 = HEIGHT - 52;
-const LABEL_X: i32 = 36;
-const FIELD_X: i32 = 230;
-const FIELD_W: i32 = 400;
-const ROW: i32 = 40;
+const COMBO_W: i32 = 320;
+const TOGGLE_W: i32 = 110;
+const SLIDER_W: i32 = 240;
+const FIELD_W: i32 = 200;
 
-const RED: COLORREF = COLORREF(0x002E2EE8);
-const GREY: COLORREF = COLORREF(0x00707070);
-const AMBER: COLORREF = COLORREF(0x000080D0);
+/// Rows whose notes or looks follow the choices.
+const CHIP_ROW: At = (PAGE_VIDEO, 0, 1);
+const CAPTURE_ROW: At = (PAGE_VIDEO, 0, 2);
+const QUALITY_ROW: At = (PAGE_VIDEO, 0, 5);
+const SYSTEM_VOLUME_ROW: At = (PAGE_SOUND, 0, 1);
+const MIC_DEVICE_ROW: At = (PAGE_SOUND, 1, 1);
+const MIC_VOLUME_ROW: At = (PAGE_SOUND, 1, 2);
+const SAVE_KEY_ROW: At = (PAGE_KEYS, 0, 0);
+const LENGTH_ROW: At = (PAGE_SAVING, 0, 0);
+const FOLDER_ROW: At = (PAGE_SAVING, 0, 1);
 
-pub struct MainWindow {
-    pub hwnd: HWND,
-    fonts: [HFONT; 2],
-    icons: [Option<HICON>; 3],
-    status_icon: HWND,
-    pub status_title: HWND,
-    status_detail: HWND,
-    status_hint: HWND,
-    pub memory: HWND,
-    pause: HWND,
-    tabs: HWND,
-    pages: Vec<Vec<HWND>>,
-    pub hints: Vec<HWND>,
-    pub list: List,
-    pub clips: Vec<ClipFile>,
-    empty: HWND,
-    clip_buttons: Vec<HWND>,
-    screen: HWND,
-    chip: HWND,
-    capture: HWND,
-    height: HWND,
-    fps: HWND,
-    quality: HWND,
-    keep: HWND,
-    cursor: HWND,
-    video_hint: HWND,
-    screens: Vec<Screen>,
-    chips: Vec<Chip>,
-    system: HWND,
-    system_volume: HWND,
-    system_text: HWND,
-    mic: HWND,
-    mic_device: HWND,
-    mic_volume: HWND,
-    mic_text: HWND,
-    mics: Vec<Device>,
-    save_key: HWND,
-    clip_length: HWND,
-    pause_key: HWND,
-    mic_key: HWND,
-    folder_text: HWND,
-    pub folder: Option<PathBuf>,
-    name_app: HWND,
-    folder_game: HWND,
-    notify: HWND,
-    sound: HWND,
-    autostart: HWND,
-    key_problems: HWND,
-    pub report: HWND,
-    apply: HWND,
-    undo: HWND,
-    pub title_colour: COLORREF,
-    /// Which state light the icon on top shows now.
-    light_shown: Option<usize>,
-}
+const KEYS_TIP: &str = "Click a box, then press the keys. Each needs Ctrl, Shift or Alt, so the \
+                        key still works everywhere else.";
 
 /// What the window needs to know about the PC to offer choices.
 pub struct Choices {
@@ -126,16 +95,78 @@ pub struct Choices {
     pub speakers: Option<String>,
 }
 
+struct Home {
+    save: HWND,
+    pause: HWND,
+    clip_buttons: Vec<HWND>,
+}
+
+struct Video {
+    screen: HWND,
+    chip: HWND,
+    capture: HWND,
+    height: HWND,
+    fps: HWND,
+    quality: HWND,
+    cursor: HWND,
+}
+
+struct Sound {
+    system: HWND,
+    system_volume: HWND,
+    mic: HWND,
+    mic_device: HWND,
+    mic_volume: HWND,
+}
+
+struct Keys {
+    save: HWND,
+    pause: HWND,
+    mic: HWND,
+}
+
+struct Saving {
+    keep: HWND,
+    name_app: HWND,
+    folder_game: HWND,
+    notify: HWND,
+    sound: HWND,
+    autostart: HWND,
+}
+
+pub struct MainWindow {
+    pub hwnd: HWND,
+    nav: Vec<HWND>,
+    /// The controls of each page, shown only with it.
+    pages: Vec<Vec<HWND>>,
+    home: Home,
+    pub list: List,
+    pub clips: Vec<ClipFile>,
+    video: Video,
+    screens: Vec<Screen>,
+    chips: Vec<Chip>,
+    sound: Sound,
+    mics: Vec<Device>,
+    keys: Keys,
+    saving: Saving,
+    pub folder: Option<PathBuf>,
+    pub report: HWND,
+    /// Undo and Apply, in the bar that shows when there are changes.
+    bar: [HWND; 2],
+}
+
 const CLASS: windows::core::PCWSTR = w!("DeskReplay.Window");
 
-pub fn register(proc: WNDPROC, icon: Option<HICON>) {
+/// Registers the window's class, with its title-bar and taskbar icons.
+pub fn register(proc: WNDPROC, small: Option<HICON>, big: Option<HICON>) {
     let class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: proc,
-        hIcon: icon.unwrap_or_default(),
-        hIconSm: icon.unwrap_or_default(),
+        hIcon: big.unwrap_or_default(),
+        hIconSm: small.unwrap_or_default(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
-        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+        // Everything is painted by `scene`.
+        hbrBackground: HBRUSH::default(),
         lpszClassName: CLASS,
         ..Default::default()
     };
@@ -150,424 +181,560 @@ fn minutes(m: u32) -> String {
     format!("{m} min")
 }
 
-fn seconds_text(s: u32) -> String {
-    if s < 60 {
-        format!("{s} s")
+/// How full the replay is: the part of the bar, and the words for it.
+pub fn replay_amount(kept_seconds: u64, length_seconds: u64) -> (f32, String) {
+    let kept = kept_seconds.min(length_seconds);
+    let filled = if length_seconds == 0 {
+        0.0
     } else {
-        format!("{} min", s / 60)
+        kept as f32 / length_seconds as f32
+    };
+    let words = format!(
+        "{} of {}",
+        length_text(kept as f64),
+        length_text(length_seconds as f64)
+    );
+    (filled, words)
+}
+
+/// Lays out a page's cards of settings, top to bottom.
+struct Stack {
+    y: i32,
+    cards: Vec<Card>,
+}
+
+impl Stack {
+    fn new() -> Self {
+        Self {
+            y: TOP,
+            cards: Vec::new(),
+        }
     }
+
+    /// Adds a card of rows, each a title and a note.
+    fn card(&mut self, heading: Option<&str>, rows: &[(&str, &str)]) {
+        if !self.cards.is_empty() {
+            self.y += CARD_GAP;
+        }
+        let heading = heading.map(|text| {
+            let y = self.y;
+            self.y += HEADING_H;
+            (text.to_string(), y)
+        });
+        let top = self.y;
+        let rows: Vec<Row> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (title, note))| Row::new(top + i as i32 * ROW_H, title, note))
+            .collect();
+        let height = rows.len() as i32 * ROW_H;
+        self.cards.push(Card {
+            heading,
+            area: (X, top, W, height),
+            rows,
+        });
+        self.y = top + height;
+    }
+
+    /// Makes room at the right of the last card's row for a control `width` wide; returns
+    /// its left edge and the row's middle. A row that is not there gets the next free line.
+    fn control(&mut self, row: usize, width: i32) -> (i32, i32) {
+        let left = X + W - PAD - width;
+        match self.row(row) {
+            Some(row) => {
+                row.text_right = left - PAD;
+                (left, row.top + ROW_H / 2)
+            }
+            None => (left, self.y + ROW_H / 2),
+        }
+    }
+
+    /// Like `control`, and draws a field box around it; returns the same.
+    fn field(&mut self, row: usize, width: i32) -> (i32, i32) {
+        let (left, middle) = self.control(row, width);
+        if let Some(row) = self.row(row) {
+            row.field = Some((left, middle - 16, width, 32));
+        }
+        (left, middle)
+    }
+
+    fn row(&mut self, row: usize) -> Option<&mut Row> {
+        self.cards.last_mut()?.rows.get_mut(row)
+    }
+
+    /// The words under the cards.
+    fn footer(&self, text: &str, height: i32) -> Footer {
+        Footer {
+            area: (X + 2, self.y + 12, W - 4, height),
+            text: text.to_string(),
+            warning: false,
+        }
+    }
+
+    fn page(self, title: &'static str, footer: Option<Footer>) -> Page {
+        Page {
+            title,
+            cards: self.cards,
+            footer,
+            settings: true,
+        }
+    }
+}
+
+fn make_window(dpi: u32) -> Option<HWND> {
+    let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: scale(WIDTH, dpi),
+        bottom: scale(HEIGHT, dpi),
+    };
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), dpi);
+    }
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CLASS,
+            w!("DeskReplay"),
+            style,
+            (sw - w) / 2,
+            (sh - h) / 2,
+            w,
+            h,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .ok()?;
+    // The title bar takes the page's colour (Windows 11; older Windows ignores this).
+    let colour = COLORREF(look::PAGE.colorref());
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&raw const colour).cast(),
+            size_of::<COLORREF>() as u32,
+        )
+    };
+    Some(hwnd)
+}
+
+fn create_nav(b: &Builder) -> Vec<HWND> {
+    let mut nav: Vec<HWND> = NAV
+        .iter()
+        .enumerate()
+        .map(|(i, (name, glyph))| {
+            let rect = (12, 70 + i as i32 * 40, NAV_W - 24, 36);
+            b.owner(Kind::Nav, name, rect, ID_NAV + i as i32, Some(*glyph))
+        })
+        .collect();
+    let quit = (12, HEIGHT - 56, NAV_W - 24, 36);
+    nav.push(b.owner(
+        Kind::Subtle,
+        "Quit DeskReplay",
+        quit,
+        ID_QUIT,
+        Some(QUIT_GLYPH),
+    ));
+    nav
+}
+
+fn create_home(b: &Builder) -> (Home, List, Page, Vec<HWND>) {
+    let save = b.owner(
+        Kind::Primary,
+        "Save the replay",
+        (SIDE_X, TOP + 32, SIDE_W, 44),
+        ID_SAVE,
+        None,
+    );
+    let pause = b.owner(
+        Kind::Standard,
+        "Pause",
+        (SIDE_X, TOP + 88, SIDE_W, 34),
+        ID_PAUSE,
+        None,
+    );
+    let open = (X + W - 148, CLIPS_HEADING.1, 148, CLIPS_HEADING.3);
+    let open = b.owner(
+        Kind::Subtle,
+        "Open folder",
+        open,
+        ID_OPEN_FOLDER,
+        Some(FOLDER_GLYPH),
+    );
+    let list = List::create(
+        b,
+        LIST,
+        ID_LIST,
+        &[
+            ("Name", 262, Align::Left),
+            ("Folder", 110, Align::Left),
+            ("Length", 64, Align::Right),
+            ("Size", 76, Align::Right),
+            ("Saved", 132, Align::Right),
+        ],
+    );
+    let buttons = [
+        ("Play", 88, ID_PLAY),
+        ("Show in folder", 128, ID_SHOW),
+        ("Rename", 96, ID_RENAME),
+        ("Delete", 96, ID_DELETE),
+    ];
+    let mut x = X + PAD;
+    let clip_buttons: Vec<HWND> = buttons
+        .iter()
+        .map(|(text, width, id)| {
+            let button = b.owner(
+                Kind::Standard,
+                text,
+                (x, CLIP_BUTTONS_Y, *width, 34),
+                *id,
+                None,
+            );
+            x += width + 8;
+            button
+        })
+        .collect();
+    let mut controls = vec![save, pause, open, list.0];
+    controls.extend(&clip_buttons);
+    let card = |area| Card {
+        heading: None,
+        area,
+        rows: Vec::new(),
+    };
+    let page = Page {
+        title: "Home",
+        cards: vec![card(HERO), card(CLIPS)],
+        footer: None,
+        settings: false,
+    };
+    let home = Home {
+        save,
+        pause,
+        clip_buttons,
+    };
+    (home, list, page, controls)
+}
+
+fn create_video(b: &Builder, two_chips: bool) -> (Video, Page, Vec<HWND>) {
+    let chip_note = if two_chips {
+        "Saves battery by using the desktop chip until a game runs."
+    } else {
+        "The chip that makes the video."
+    };
+    let mut stack = Stack::new();
+    stack.card(
+        None,
+        &[
+            ("Screen", "The screen that is recorded."),
+            ("Recording chip", chip_note),
+            ("How to capture", ""),
+            ("Resolution", "Smaller pictures make smaller clips."),
+            ("Frame rate", "Pictures a second in each clip."),
+            ("Quality", ""),
+            ("Mouse pointer", "Shows the pointer in clips."),
+        ],
+    );
+    let mut combo = |row: usize| {
+        let (x, middle) = stack.control(row, COMBO_W);
+        b.combo((x, middle, COMBO_W), 460, ID_SETTING)
+    };
+    let (screen, chip, capture, height, fps, quality) =
+        (combo(0), combo(1), combo(2), combo(3), combo(4), combo(5));
+    let (x, middle) = stack.control(6, TOGGLE_W);
+    let cursor = b.toggle((x, middle - 16, TOGGLE_W, 32), ID_SETTING);
+    let video = Video {
+        screen,
+        chip,
+        capture,
+        height,
+        fps,
+        quality,
+        cursor,
+    };
+    let controls = vec![screen, chip, capture, height, fps, quality, cursor];
+    (video, stack.page("Video", None), controls)
+}
+
+fn create_sound(b: &Builder, speakers: Option<&str>) -> (Sound, Page, Vec<HWND>) {
+    let plays_on = format!("Plays on: {}", speakers.unwrap_or("no speakers found"));
+    let mut stack = Stack::new();
+    stack.card(
+        Some("PC sound"),
+        &[("Record what the PC plays", &plays_on), ("Volume", "")],
+    );
+    let (x, middle) = stack.control(0, TOGGLE_W);
+    let system = b.toggle((x, middle - 16, TOGGLE_W, 32), ID_SETTING);
+    let (x, middle) = stack.control(1, SLIDER_W);
+    let slider = (x, middle - 16, SLIDER_W, 32);
+    let system_volume = b.slider(slider, ID_SLIDER_SYSTEM, MAX_SYSTEM_VOLUME);
+    stack.card(
+        Some("Microphone"),
+        &[
+            (
+                "Record my microphone",
+                "The mute hotkey silences it in clips.",
+            ),
+            ("Microphone", "Windows' default, or one you choose."),
+            ("Volume", ""),
+        ],
+    );
+    let (x, middle) = stack.control(0, TOGGLE_W);
+    let mic = b.toggle((x, middle - 16, TOGGLE_W, 32), ID_SETTING);
+    let (x, middle) = stack.control(1, COMBO_W);
+    let mic_device = b.combo((x, middle, COMBO_W), 460, ID_SETTING);
+    let (x, middle) = stack.control(2, SLIDER_W);
+    let slider = (x, middle - 16, SLIDER_W, 32);
+    let mic_volume = b.slider(slider, ID_SLIDER_MIC, MAX_MIC_VOLUME);
+    let footer = stack.footer(
+        "PC sound and the microphone are mixed into one sound track.",
+        40,
+    );
+    let sound = Sound {
+        system,
+        system_volume,
+        mic,
+        mic_device,
+        mic_volume,
+    };
+    let controls = vec![system, system_volume, mic, mic_device, mic_volume];
+    (sound, stack.page("Sound", Some(footer)), controls)
+}
+
+fn create_keys(b: &Builder) -> (Keys, Page, Vec<HWND>) {
+    let mut stack = Stack::new();
+    stack.card(
+        None,
+        &[
+            ("Save the replay", ""),
+            ("Pause or resume", "Stops recording until pressed again."),
+            ("Mute the microphone", "Silences the microphone in clips."),
+        ],
+    );
+    let mut boxes = Vec::new();
+    for row in 0..3 {
+        let (x, middle) = stack.field(row, FIELD_W);
+        boxes.push(b.hotkey((x + 10, middle - 10, FIELD_W - 20, 20), ID_SETTING));
+    }
+    let footer = stack.footer(KEYS_TIP, 60);
+    let keys = Keys {
+        save: boxes[0],
+        pause: boxes[1],
+        mic: boxes[2],
+    };
+    (keys, stack.page("Hotkeys", Some(footer)), boxes)
+}
+
+fn create_saving(b: &Builder) -> (Saving, Page, Vec<HWND>) {
+    let mut stack = Stack::new();
+    stack.card(
+        Some("Replay and clips"),
+        &[
+            ("Replay length", ""),
+            ("Clips folder", ""),
+            (
+                "Name clips after the app in front",
+                "Such as \u{201C}VALORANT 2026-12-18 21-04-11\u{201D}.",
+            ),
+            (
+                "A folder for each game",
+                "Clips from anything else go in \u{201C}Desktop\u{201D}.",
+            ),
+        ],
+    );
+    let (x, middle) = stack.control(0, 160);
+    let keep = b.combo((x, middle, 160), 160, ID_SETTING);
+    let (x, middle) = stack.control(1, 96 + 8 + 80);
+    let change = b.owner(
+        Kind::Standard,
+        "Change…",
+        (x, middle - 16, 96, 32),
+        ID_FOLDER_CHANGE,
+        None,
+    );
+    let open = b.owner(
+        Kind::Standard,
+        "Open",
+        (x + 104, middle - 16, 80, 32),
+        ID_FOLDER_OPEN,
+        None,
+    );
+    stack.cards[0].rows[1].path = true;
+    let toggle = |stack: &mut Stack, row: usize| {
+        let (x, middle) = stack.control(row, TOGGLE_W);
+        b.toggle((x, middle - 16, TOGGLE_W, 32), ID_SETTING)
+    };
+    let name_app = toggle(&mut stack, 2);
+    let folder_game = toggle(&mut stack, 3);
+    stack.card(
+        Some("Notifications and startup"),
+        &[
+            ("Show a notification", "When a clip is saved."),
+            ("Play a sound", "A short sound when a clip is saved."),
+            ("Start with Windows", "In the background, when you sign in."),
+        ],
+    );
+    let notify = toggle(&mut stack, 0);
+    let sound = toggle(&mut stack, 1);
+    let autostart = toggle(&mut stack, 2);
+    let saving = Saving {
+        keep,
+        name_app,
+        folder_game,
+        notify,
+        sound,
+        autostart,
+    };
+    let controls = vec![
+        keep,
+        change,
+        open,
+        name_app,
+        folder_game,
+        notify,
+        sound,
+        autostart,
+    ];
+    (saving, stack.page("Saving", None), controls)
+}
+
+fn create_pc(b: &Builder) -> (HWND, Page, Vec<HWND>) {
+    let area = (X, TOP, W, HEIGHT - 24 - TOP);
+    let style = ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL.0 | ES_AUTOVSCROLL as u32;
+    let report_area = (X + PAD, TOP + 14, W - 2 * PAD, area.3 - 14 - 62);
+    let report = b.add(w!("EDIT"), "Looking at this PC…", style, 0, report_area, 0);
+    let y = TOP + area.3 - 14 - 34;
+    let refresh = b.owner(
+        Kind::Standard,
+        "Look again",
+        (X + PAD, y, 128, 34),
+        ID_REFRESH,
+        None,
+    );
+    let page = Page {
+        title: "This PC",
+        cards: vec![Card {
+            heading: None,
+            area,
+            rows: Vec::new(),
+        }],
+        footer: None,
+        settings: false,
+    };
+    (report, page, vec![report, refresh])
+}
+
+fn create_bar(b: &Builder) -> [HWND; 2] {
+    let (x, y, w, h) = scene::BAR;
+    let top = y + (h - 34) / 2;
+    let apply = (x + w - PAD - 96, top, 96, 34);
+    let undo = (apply.0 - 8 - 96, top, 96, 34);
+    [
+        b.owner(Kind::Standard, "Undo", undo, ID_UNDO, None),
+        b.owner(Kind::Primary, "Apply", apply, ID_APPLY, None),
+    ]
+}
+
+/// Whether the main screen is on one chip and games run on another.
+fn has_two_chips(screens: &[Screen], chips: &[Chip]) -> bool {
+    let game = chips.iter().find(|c| c.game);
+    let desktop = screens
+        .iter()
+        .find(|s| s.primary)
+        .and_then(|s| chips.iter().find(|c| c.id == s.chip));
+    matches!((desktop, game), (Some(d), Some(g)) if d.id != g.id)
 }
 
 impl MainWindow {
     pub fn create(settings: &Settings, found: Choices) -> Option<Self> {
         let dpi = unsafe { GetDpiForSystem() };
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: WIDTH * dpi as i32 / 96,
-            bottom: HEIGHT * dpi as i32 / 96,
-        };
-        unsafe {
-            let _ = AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), dpi);
-        }
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS,
-                w!("DeskReplay"),
-                style,
-                (sw - w) / 2,
-                (sh - h) / 2,
-                w,
-                h,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
-        .ok()?;
-        let fonts = [ui::font(9, dpi, false), ui::font(15, dpi, true)];
+        let hwnd = make_window(dpi)?;
+        let fonts = Fonts::new(dpi);
         let b = Builder {
             parent: hwnd,
             dpi,
-            font: fonts[0],
+            font: fonts.body,
         };
-        let big = Builder {
-            parent: hwnd,
-            dpi,
-            font: fonts[1],
-        };
-        let icon_size = b.px(20);
-        let icons = [Light::Recording, Light::Paused, Light::Problem].map(|l| dot(l, icon_size));
-
-        // The state, always in view.
-        let status_icon = b.add(
-            w!("STATIC"),
-            "",
-            ui::SS_ICON | ui::SS_CENTERIMAGE,
-            0,
-            (24, 20, 24, 28),
-            0,
-        );
-        let status_title = big.label("Starting…", (54, 16, 520, 34));
-        let status_detail = b.label("", (56, 52, 720, 20));
-        let status_hint = b.label("", (56, 72, 720, 20));
-        let save_labels = [
-            "Save last 30 s",
-            "Save last 1 min",
-            "Save last 2 min",
-            "Save last 5 min",
+        let nav = create_nav(&b);
+        let two_chips = has_two_chips(&found.screens, &found.chips);
+        let (home, list, home_page, home_controls) = create_home(&b);
+        let (video, video_page, video_controls) = create_video(&b, two_chips);
+        let (sound, sound_page, sound_controls) = create_sound(&b, found.speakers.as_deref());
+        let (keys, keys_page, keys_controls) = create_keys(&b);
+        let (saving, saving_page, saving_controls) = create_saving(&b);
+        let (report, pc_page, pc_controls) = create_pc(&b);
+        let bar = create_bar(&b);
+        let pages = vec![
+            home_page,
+            video_page,
+            sound_page,
+            keys_page,
+            saving_page,
+            pc_page,
         ];
-        for (i, label) in save_labels.iter().enumerate() {
-            b.button(label, (56 + i as i32 * 126, 96, 118, 30), ID_SAVE[i]);
-        }
-        let pause = b.button("Pause", (WIDTH - 24 - 110, 96, 110, 30), ID_PAUSE);
-
-        // Only the row of tabs: the pages sit on the window itself, so every control shares
-        // its background.
-        let tabs = b.add(
-            WC_TABCONTROLW,
-            "",
-            WS_TABSTOP.0 | WS_CLIPSIBLINGS.0,
-            0,
-            (16, TAB_TOP, WIDTH - 32, TAB_HEIGHT),
-            ID_TABS,
-        );
-        for (i, name) in ["Clips", "Video", "Sound", "Hotkeys and saving", "This PC"]
-            .iter()
-            .enumerate()
-        {
-            let text = HSTRING::from(*name);
-            let item = TCITEMW {
-                mask: TCIF_TEXT,
-                pszText: PWSTR(text.as_ptr() as *mut _),
-                ..Default::default()
-            };
-            send(tabs, TCM_INSERTITEMW, i, &raw const item as isize);
-        }
-
-        let mut hints = vec![status_detail, status_hint];
-        let mut pages: Vec<Vec<HWND>> = vec![Vec::new(); 5];
-
-        // Clips.
-        let list_h = BOTTOM - PAGE_TOP - 64;
-        let list = List::create(
-            &b,
-            (32, PAGE_TOP, WIDTH - 64, list_h),
-            ID_LIST,
-            &[
-                ("Name", 300, Align::Left),
-                ("Folder", 120, Align::Left),
-                ("Length", 70, Align::Right),
-                ("Size", 80, Align::Right),
-                ("Saved", 150, Align::Right),
-            ],
-        );
-        let empty = b.label(
-            "No clips yet. Press a Save button above, or the save hotkey during a game.",
-            (48, PAGE_TOP + 40, WIDTH - 96, 40),
-        );
-        hints.push(empty);
-        let by = PAGE_TOP + list_h + 12;
-        let clip_buttons = vec![
-            b.button("Play", (32, by, 90, 30), ID_PLAY),
-            b.button("Show in folder", (130, by, 120, 30), ID_SHOW),
-            b.button("Rename", (258, by, 90, 30), ID_RENAME),
-            b.button("Delete", (356, by, 90, 30), ID_DELETE),
-        ];
-        let open_folder = b.button(
-            "Open clips folder",
-            (WIDTH - 32 - 150, by, 150, 30),
-            ID_OPEN_FOLDER,
-        );
-        pages[0].extend([list.0, empty, open_folder]);
-        pages[0].extend(clip_buttons.iter().copied());
-
-        // Video.
-        let row = |n: i32| PAGE_TOP + 4 + n * ROW;
-        let labels = [
-            "Screen",
-            "Recording chip",
-            "How to capture",
-            "Resolution",
-            "Frame rate",
-            "Quality",
-            "Keep the last",
-        ];
-        for (n, text) in labels.iter().enumerate() {
-            pages[1].push(b.label(text, (LABEL_X, row(n as i32) + 4, 180, 20)));
-        }
-        let combo = |n: i32| b.combo((FIELD_X, row(n), FIELD_W + 120, 0), ID_SETTING);
-        let (screen, chip, capture, height, fps, quality, keep) = (
-            combo(0),
-            combo(1),
-            combo(2),
-            combo(3),
-            combo(4),
-            combo(5),
-            combo(6),
-        );
-        let cursor = b.check(
-            "Show the mouse pointer",
-            (FIELD_X, row(7), 300, 24),
-            ID_SETTING,
-        );
-        let video_hint = b.label("", (FIELD_X, row(7) + 32, FIELD_W + 120, 40));
-        hints.push(video_hint);
-        pages[1].extend([
-            screen, chip, capture, height, fps, quality, keep, cursor, video_hint,
-        ]);
-
-        // Sound.
-        let system = b.check(
-            "Record what the PC plays",
-            (LABEL_X, row(0), 300, 24),
-            ID_SETTING,
-        );
-        let speakers = b.label(
-            &format!(
-                "Plays on: {}",
-                found.speakers.as_deref().unwrap_or("no speakers found")
-            ),
-            (FIELD_X + 120, row(0) + 3, 400, 20),
-        );
-        let system_label = b.label("Volume", (LABEL_X + 22, row(1) + 6, 150, 20));
-        let system_volume = b.slider(
-            (FIELD_X, row(1), 300, 32),
-            ID_SLIDER_SYSTEM,
-            MAX_SYSTEM_VOLUME,
-        );
-        let system_text = b.label("100%", (FIELD_X + 310, row(1) + 6, 60, 20));
-        let mic = b.check(
-            "Record my microphone",
-            (LABEL_X, row(2) + 16, 300, 24),
-            ID_SETTING,
-        );
-        let mic_label = b.label("Microphone", (LABEL_X + 22, row(3) + 20, 150, 20));
-        let mic_device = b.combo((FIELD_X, row(3) + 16, FIELD_W, 0), ID_SETTING);
-        let mic_volume_label = b.label("Volume", (LABEL_X + 22, row(4) + 22, 150, 20));
-        let mic_volume = b.slider(
-            (FIELD_X, row(4) + 16, 300, 32),
-            ID_SLIDER_MIC,
-            MAX_MIC_VOLUME,
-        );
-        let mic_text = b.label("100%", (FIELD_X + 310, row(4) + 22, 60, 20));
-        let sound_hint = b.label(
-            "PC sound and microphone are mixed into one track. The mute hotkey silences the \
-             microphone in the recording without stopping it.",
-            (LABEL_X, row(5) + 28, WIDTH - 2 * LABEL_X - 16, 40),
-        );
-        hints.extend([speakers, sound_hint]);
-        pages[2].extend([
-            system,
-            speakers,
-            system_label,
-            system_volume,
-            system_text,
-            mic,
-            mic_label,
-            mic_device,
-            mic_volume_label,
-            mic_volume,
-            mic_text,
-            sound_hint,
-        ]);
-
-        // Hotkeys and saving.
-        let key_labels = [
-            "Save a clip",
-            "Pause or resume",
-            "Mute the microphone",
-            "Clips folder",
-        ];
-        for (n, text) in key_labels.iter().enumerate() {
-            pages[3].push(b.label(text, (LABEL_X, row(n as i32) + 4, 180, 20)));
-        }
-        let save_key = b.hotkey((FIELD_X, row(0), 180, 26), ID_SETTING);
-        let length_label = b.label("saves the last", (FIELD_X + 192, row(0) + 4, 100, 20));
-        let clip_length = b.combo((FIELD_X + 296, row(0), 100, 0), ID_SETTING);
-        let pause_key = b.hotkey((FIELD_X, row(1), 180, 26), ID_SETTING);
-        let mic_key = b.hotkey((FIELD_X, row(2), 180, 26), ID_SETTING);
-        let folder_text = b.add(
-            w!("EDIT"),
-            "",
-            ES_READONLY as u32 | ES_AUTOHSCROLL as u32,
-            WS_EX_CLIENTEDGE.0,
-            (FIELD_X, row(3), 300, 26),
-            0,
-        );
-        let change = b.button("Change…", (FIELD_X + 308, row(3), 90, 26), ID_FOLDER_CHANGE);
-        let open = b.button("Open", (FIELD_X + 404, row(3), 70, 26), ID_FOLDER_OPEN);
-        let name_app = b.check(
-            "Name clips after the program in front, such as \"VALORANT 2026-12-18 21-04-11\"",
-            (LABEL_X, row(4) + 8, WIDTH - 2 * LABEL_X - 16, 24),
-            ID_SETTING,
-        );
-        let folder_game = b.check(
-            "Put each game's clips in a folder named after it, and all others in \"Desktop\"",
-            (LABEL_X, row(4) + 36, WIDTH - 2 * LABEL_X - 16, 24),
-            ID_SETTING,
-        );
-        let notify = b.check(
-            "Show a notification when a clip is saved",
-            (LABEL_X, row(5) + 24, 500, 24),
-            ID_SETTING,
-        );
-        let sound = b.check(
-            "Play a short sound when a clip is saved",
-            (LABEL_X, row(6) + 12, 500, 24),
-            ID_SETTING,
-        );
-        let autostart = b.check(
-            "Start DeskReplay when I sign in to Windows",
-            (LABEL_X, row(7), 500, 24),
-            ID_SETTING,
-        );
-        let key_problems = b.label("", (LABEL_X, row(8) - 4, WIDTH - 2 * LABEL_X - 16, 40));
-        pages[3].extend([
-            save_key,
-            length_label,
-            clip_length,
-            pause_key,
-            mic_key,
-            folder_text,
-            change,
-            open,
-            name_app,
-            folder_game,
-            notify,
-            sound,
-            autostart,
-            key_problems,
-        ]);
-
-        // This PC.
-        let report_style =
-            ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL.0 | ES_AUTOVSCROLL as u32;
-        let report = b.add(
-            w!("EDIT"),
-            "Looking at this PC…",
-            report_style,
-            0,
-            (32, PAGE_TOP, WIDTH - 64, BOTTOM - PAGE_TOP - 64),
-            0,
-        );
-        let refresh = b.button("Look again", (32, BOTTOM - 56, 110, 30), ID_REFRESH);
-        pages[4].extend([report, refresh]);
-
-        // Bottom bar.
-        let memory = b.label("", (24, BOTTOM + 14, 430, 20));
-        hints.push(memory);
-        let apply = b.button(
-            "Apply",
-            (WIDTH - 24 - 3 * 100 - 16, BOTTOM + 8, 100, 32),
-            ID_APPLY,
-        );
-        let undo = b.button(
-            "Undo changes",
-            (WIDTH - 24 - 2 * 100 - 8, BOTTOM + 8, 100, 32),
-            ID_UNDO,
-        );
-        b.button("Quit", (WIDTH - 24 - 100, BOTTOM + 8, 100, 32), ID_QUIT);
-
-        // The tab control goes under the page controls, which sit on top of it.
-        unsafe {
-            let _ = SetWindowPos(
-                tabs,
-                Some(HWND_BOTTOM),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-        }
+        scene::install(Some(scene::Scene::new(hwnd, dpi, fonts, pages)));
         let mut window = Self {
             hwnd,
-            fonts,
-            icons,
-            status_icon,
-            status_title,
-            status_detail,
-            status_hint,
-            memory,
-            pause,
-            tabs,
-            pages,
-            hints,
+            nav,
+            pages: vec![
+                home_controls,
+                video_controls,
+                sound_controls,
+                keys_controls,
+                saving_controls,
+                pc_controls,
+            ],
+            home,
             list,
             clips: Vec::new(),
-            empty,
-            clip_buttons,
-            screen,
-            chip,
-            capture,
-            height,
-            fps,
-            quality,
-            keep,
-            cursor,
-            video_hint,
+            video,
             screens: found.screens,
             chips: found.chips,
-            system,
-            system_volume,
-            system_text,
-            mic,
-            mic_device,
-            mic_volume,
-            mic_text,
-            mics: found.mics,
-            save_key,
-            clip_length,
-            pause_key,
-            mic_key,
-            folder_text,
-            folder: settings.clips_folder.clone(),
-            name_app,
-            folder_game,
-            notify,
             sound,
-            autostart,
-            key_problems,
+            mics: found.mics,
+            keys,
+            saving,
+            folder: settings.clips_folder.clone(),
             report,
-            apply,
-            undo,
-            title_colour: GREY,
-            light_shown: None,
+            bar,
         };
         window.load(settings);
-        window.show_page(0);
+        window.show_page(PAGE_HOME);
         Some(window)
     }
 
     pub fn show_page(&self, page: usize) {
+        scene::set_page(page);
+        for (i, item) in self.nav.iter().enumerate() {
+            look::set_on(*item, i == page);
+        }
         for (i, controls) in self.pages.iter().enumerate() {
             for control in controls {
                 ui::show(*control, i == page);
             }
         }
-        if page == 0 {
-            ui::show(self.empty, self.clips.is_empty());
+        if page == PAGE_HOME {
             ui::show(self.list.0, !self.clips.is_empty());
+        }
+        self.show_bar(scene::bar_shown());
+    }
+
+    fn show_bar(&self, shown: bool) {
+        for button in self.bar {
+            ui::show(button, shown);
         }
     }
 
     pub fn page(&self) -> usize {
-        send(self.tabs, TCM_GETCURSEL, 0, 0).max(0) as usize
+        scene::page()
     }
 
     pub fn select_page(&self, page: usize) {
-        send(
-            self.tabs,
-            windows::Win32::UI::Controls::TCM_SETCURSEL,
-            page,
-            0,
-        );
         self.show_page(page);
     }
 
@@ -581,21 +748,10 @@ impl MainWindow {
         fn name(chip: Option<&Chip>) -> &str {
             chip.map_or("none found", |c| c.name.as_str())
         }
-        let two_chips = matches!((desktop, game), (Some(d), Some(g)) if d.id != g.id);
         vec![
-            if two_chips {
-                "Automatic (recommended): desktop chip, game chip while a game runs".into()
-            } else {
-                "Automatic (recommended)".into()
-            },
-            format!(
-                "Desktop chip: {} (saves battery, uses more RAM)",
-                name(desktop)
-            ),
-            format!(
-                "Game chip: {} (uses the least RAM, keeps it awake)",
-                name(game)
-            ),
+            "Automatic (recommended)".into(),
+            format!("Desktop chip: {}", name(desktop)),
+            format!("Game chip: {}", name(game)),
         ]
     }
 
@@ -628,6 +784,39 @@ impl MainWindow {
     /// Shows `settings` in the controls.
     pub fn load(&mut self, s: &Settings) {
         self.keep_missing_choices(s);
+        self.load_video(s);
+        let v = &self.sound;
+        look::set_on(v.system, s.system_sound);
+        ui::set_slider(v.system_volume, s.system_volume);
+        look::set_on(v.mic, s.mic);
+        let mut mics = vec!["Windows default microphone".to_string()];
+        mics.extend(self.mics.iter().map(|d| d.name.clone()));
+        let mic = s
+            .mic_device
+            .as_ref()
+            .and_then(|id| self.mics.iter().position(|d| &d.id == id))
+            .map_or(0, |i| i + 1);
+        ui::fill_combo(v.mic_device, &mics, mic);
+        ui::set_slider(v.mic_volume, s.mic_volume);
+
+        ui::set_hotkey(self.keys.save, s.save_hotkey);
+        ui::set_hotkey(self.keys.pause, s.pause_hotkey);
+        ui::set_hotkey(self.keys.mic, s.mic_hotkey);
+        let v = &self.saving;
+        let keeps: Vec<String> = KEEP_CHOICES.iter().map(|m| minutes(*m)).collect();
+        ui::fill_combo(v.keep, &keeps, choices(&KEEP_CHOICES, s.keep_minutes));
+        look::set_on(v.name_app, s.name_after_app);
+        look::set_on(v.folder_game, s.folder_per_game);
+        look::set_on(v.notify, s.notify);
+        look::set_on(v.sound, s.save_sound);
+        look::set_on(v.autostart, s.start_with_windows);
+        self.folder = s.clips_folder.clone();
+        self.refresh_derived(s);
+        self.set_dirty(false);
+    }
+
+    fn load_video(&self, s: &Settings) {
+        let v = &self.video;
         let screens: Vec<String> = self
             .screens
             .iter()
@@ -644,12 +833,12 @@ impl MainWindow {
             .iter()
             .position(|x| s.screen.as_ref() == Some(&x.device));
         let main = self.screens.iter().position(|x| x.primary).unwrap_or(0);
-        ui::fill_combo(self.screen, &screens, screen.unwrap_or(main));
+        ui::fill_combo(v.screen, &screens, screen.unwrap_or(main));
         let chip = choices(
             &[ChipChoice::Auto, ChipChoice::Desktop, ChipChoice::Game],
             s.chip,
         );
-        ui::fill_combo(self.chip, &self.chip_choice_names(), chip);
+        ui::fill_combo(v.chip, &self.chip_choice_names(), chip);
         let capture = choices(
             &[
                 CaptureChoice::Auto,
@@ -661,9 +850,9 @@ impl MainWindow {
         let capture_names = [
             "Automatic (recommended)",
             "Windows Graphics Capture",
-            "Desktop Duplication (no mouse pointer, desktop chip only)",
+            "Desktop Duplication",
         ];
-        ui::fill_combo(self.capture, &capture_names.map(String::from), capture);
+        ui::fill_combo(v.capture, &capture_names.map(String::from), capture);
         let heights: Vec<String> = HEIGHT_CHOICES
             .iter()
             .map(|h| {
@@ -674,121 +863,72 @@ impl MainWindow {
                 }
             })
             .collect();
-        ui::fill_combo(
-            self.height,
-            &heights,
-            choices(&HEIGHT_CHOICES, s.max_height),
-        );
+        ui::fill_combo(v.height, &heights, choices(&HEIGHT_CHOICES, s.max_height));
         let rates: Vec<String> = FPS_CHOICES
             .iter()
             .rev()
             .map(|f| format!("{f} FPS"))
             .collect();
         let fps_order: Vec<u32> = FPS_CHOICES.iter().rev().copied().collect();
-        ui::fill_combo(self.fps, &rates, choices(&fps_order, s.fps));
-        let qualities = [
-            "High (sharpest, biggest files)",
-            "Medium",
-            "Low (smallest files)",
-        ]
-        .map(String::from);
+        ui::fill_combo(v.fps, &rates, choices(&fps_order, s.fps));
+        let qualities = ["High", "Medium", "Low"].map(String::from);
         ui::fill_combo(
-            self.quality,
+            v.quality,
             &qualities,
             choices(&[Quality::High, Quality::Medium, Quality::Low], s.quality),
         );
-        let keeps: Vec<String> = KEEP_CHOICES.iter().map(|m| minutes(*m)).collect();
-        ui::fill_combo(self.keep, &keeps, choices(&KEEP_CHOICES, s.keep_minutes));
-        ui::set_checked(self.cursor, s.show_cursor);
-
-        ui::set_checked(self.system, s.system_sound);
-        ui::set_slider(self.system_volume, s.system_volume);
-        ui::set_checked(self.mic, s.mic);
-        let mut mics = vec!["Windows default microphone".to_string()];
-        mics.extend(self.mics.iter().map(|d| d.name.clone()));
-        let mic = s
-            .mic_device
-            .as_ref()
-            .and_then(|id| self.mics.iter().position(|d| &d.id == id))
-            .map_or(0, |i| i + 1);
-        ui::fill_combo(self.mic_device, &mics, mic);
-        ui::set_slider(self.mic_volume, s.mic_volume);
-
-        ui::set_hotkey(self.save_key, s.save_hotkey);
-        ui::set_hotkey(self.pause_key, s.pause_hotkey);
-        ui::set_hotkey(self.mic_key, s.mic_hotkey);
-        let lengths: Vec<String> = CLIP_CHOICES.iter().map(|c| seconds_text(*c)).collect();
-        ui::fill_combo(
-            self.clip_length,
-            &lengths,
-            choices(&CLIP_CHOICES, s.clip_seconds),
-        );
-        self.folder = s.clips_folder.clone();
-        ui::set_checked(self.name_app, s.name_after_app);
-        ui::set_checked(self.folder_game, s.folder_per_game);
-        ui::set_checked(self.notify, s.notify);
-        ui::set_checked(self.sound, s.save_sound);
-        ui::set_checked(self.autostart, s.start_with_windows);
-        self.refresh_derived(s);
-        self.set_dirty(false);
+        look::set_on(v.cursor, s.show_cursor);
     }
 
     /// Reads the controls into settings, starting from `base` for anything not shown.
     pub fn read(&self, base: &Settings) -> Settings {
         let fps_order: Vec<u32> = FPS_CHOICES.iter().rev().copied().collect();
-        let mic = ui::combo_index(self.mic_device);
+        let (v, sound, saving) = (&self.video, &self.sound, &self.saving);
+        let mic = ui::combo_index(sound.mic_device);
         Settings {
             // The main screen stays "the main screen" rather than one named screen.
             screen: self
                 .screens
-                .get(ui::combo_index(self.screen))
+                .get(ui::combo_index(v.screen))
                 .filter(|s| !(s.primary && base.screen.is_none()))
                 .map(|s| s.device.clone()),
             chip: [ChipChoice::Auto, ChipChoice::Desktop, ChipChoice::Game]
-                [ui::combo_index(self.chip).min(2)],
+                [ui::combo_index(v.chip).min(2)],
             capture: [
                 CaptureChoice::Auto,
                 CaptureChoice::Wgc,
                 CaptureChoice::Duplication,
-            ][ui::combo_index(self.capture).min(2)],
-            max_height: HEIGHT_CHOICES[ui::combo_index(self.height).min(HEIGHT_CHOICES.len() - 1)],
-            fps: fps_order[ui::combo_index(self.fps).min(fps_order.len() - 1)],
+            ][ui::combo_index(v.capture).min(2)],
+            max_height: HEIGHT_CHOICES[ui::combo_index(v.height).min(HEIGHT_CHOICES.len() - 1)],
+            fps: fps_order[ui::combo_index(v.fps).min(fps_order.len() - 1)],
             quality: [Quality::High, Quality::Medium, Quality::Low]
-                [ui::combo_index(self.quality).min(2)],
-            keep_minutes: KEEP_CHOICES[ui::combo_index(self.keep).min(KEEP_CHOICES.len() - 1)],
-            show_cursor: ui::checked(self.cursor),
-            system_sound: ui::checked(self.system),
-            system_volume: ui::slider(self.system_volume),
-            mic: ui::checked(self.mic),
+                [ui::combo_index(v.quality).min(2)],
+            keep_minutes: KEEP_CHOICES[ui::combo_index(saving.keep).min(KEEP_CHOICES.len() - 1)],
+            show_cursor: look::is_on(v.cursor),
+            system_sound: look::is_on(sound.system),
+            system_volume: ui::slider(sound.system_volume),
+            mic: look::is_on(sound.mic),
             mic_device: if mic == 0 {
                 None
             } else {
                 self.mics.get(mic - 1).map(|d| d.id.clone())
             },
-            mic_volume: ui::slider(self.mic_volume),
+            mic_volume: ui::slider(sound.mic_volume),
             clips_folder: self.folder.clone(),
-            name_after_app: ui::checked(self.name_app),
-            folder_per_game: ui::checked(self.folder_game),
-            save_hotkey: ui::hotkey(self.save_key),
-            pause_hotkey: ui::hotkey(self.pause_key),
-            mic_hotkey: ui::hotkey(self.mic_key),
-            clip_seconds: CLIP_CHOICES
-                [ui::combo_index(self.clip_length).min(CLIP_CHOICES.len() - 1)],
-            start_with_windows: ui::checked(self.autostart),
-            notify: ui::checked(self.notify),
-            save_sound: ui::checked(self.sound),
+            name_after_app: look::is_on(saving.name_app),
+            folder_per_game: look::is_on(saving.folder_game),
+            save_hotkey: ui::hotkey(self.keys.save),
+            pause_hotkey: ui::hotkey(self.keys.pause),
+            mic_hotkey: ui::hotkey(self.keys.mic),
+            start_with_windows: look::is_on(saving.autostart),
+            notify: look::is_on(saving.notify),
+            save_sound: look::is_on(saving.sound),
         }
         .corrected()
     }
 
-    /// Texts that follow from other choices: volume numbers, disk use, folder.
+    /// Notes that follow from the choices: sizes, volumes, the folder.
     pub fn refresh_derived(&self, s: &Settings) {
-        ui::set_text(self.system_text, &format!("{}%", s.system_volume));
-        ui::set_text(self.mic_text, &format!("{}%", s.mic_volume));
-        ui::enable(self.system_volume, s.system_sound);
-        for control in [self.mic_device, self.mic_volume] {
-            ui::enable(control, s.mic);
-        }
         let screen = self
             .screens
             .iter()
@@ -798,118 +938,74 @@ impl MainWindow {
             deskreplay::plan::output_size(x.size, s.max_height)
         });
         let bits = u64::from(s.bitrate(size));
-        let disk = bits / 8 * u64::from(s.keep_minutes) * 60;
-        ui::set_text(
-            self.video_hint,
-            &format!(
-                "Records {}×{} at {:.0} Mbit/s. Keeping {} uses about {} of disk space, never RAM.",
-                size.0,
-                size.1,
-                bits as f64 / 1e6,
-                minutes(s.keep_minutes),
-                size_text(disk)
-            ),
+        let quality = format!(
+            "Records {}×{} at {:.0} Mbit/s.",
+            size.0,
+            size.1,
+            bits as f64 / 1e6
         );
+        scene::set_row(QUALITY_ROW, Some(&quality), None);
+        let disk = bits / 8 * u64::from(s.replay_seconds());
+        let length = format!(
+            "For the desktop and games alike. About {} of disk, never RAM.",
+            size_text(disk)
+        );
+        scene::set_row(LENGTH_ROW, Some(&length), None);
+        let save_key = format!(
+            "Saves the last {} as a clip, from any game or app.",
+            minutes(s.keep_minutes)
+        );
+        scene::set_row(SAVE_KEY_ROW, Some(&save_key), None);
+        scene::set_row(CHIP_ROW, Some(chip_note(s.chip)), None);
+        scene::set_row(CAPTURE_ROW, Some(capture_note(s.capture)), None);
+        let volume = format!("{}%", s.system_volume);
+        scene::set_row(SYSTEM_VOLUME_ROW, Some(&volume), Some(s.system_sound));
+        let volume = format!("{}%", s.mic_volume);
+        scene::set_row(MIC_VOLUME_ROW, Some(&volume), Some(s.mic));
+        scene::set_row(MIC_DEVICE_ROW, None, Some(s.mic));
+        ui::enable(self.sound.system_volume, s.system_sound);
+        for control in [self.sound.mic_device, self.sound.mic_volume] {
+            ui::enable(control, s.mic);
+        }
         let folder = s
             .clips_folder
             .clone()
             .unwrap_or_else(super::system::default_clips_folder);
-        ui::set_text(self.folder_text, &folder.display().to_string());
+        scene::set_row(FOLDER_ROW, Some(&folder.display().to_string()), None);
     }
 
     pub fn set_dirty(&self, dirty: bool) {
-        ui::enable(self.apply, dirty);
-        ui::enable(self.undo, dirty);
+        ui::enable(self.bar[0], dirty);
+        ui::enable(self.bar[1], dirty);
+        self.show_bar(scene::set_dirty(dirty));
     }
 
     pub fn set_key_problems(&self, problems: &[String]) {
-        let text = if problems.is_empty() {
-            String::new()
+        if problems.is_empty() {
+            scene::set_footer(PAGE_KEYS, KEYS_TIP, false);
         } else {
-            problems.join("\n")
-        };
-        ui::set_text(self.key_problems, &text);
+            scene::set_footer(PAGE_KEYS, &problems.join("\n"), true);
+        }
     }
 
-    /// Updates the state shown on top.
+    /// Brings the state on Home up to date.
     pub fn refresh_status(&mut self, engine: &Engine, problem_keys: bool) {
-        let (light, title) = match &engine.status {
-            Status::Recording => (Light::Recording, "Recording".to_string()),
-            Status::Starting => (Light::Paused, "Starting…".to_string()),
-            Status::Paused => (Light::Paused, "Paused".to_string()),
-            Status::Asleep => (Light::Paused, "Paused while the PC sleeps".to_string()),
-            Status::Problem(_) => (Light::Problem, "Not recording right now".to_string()),
-        };
-        self.title_colour = match light {
-            Light::Recording => RED,
-            Light::Paused => GREY,
-            Light::Problem => AMBER,
-        };
-        let index = light as usize;
-        if self.light_shown != Some(index) {
-            self.light_shown = Some(index);
-            if let Some(icon) = self.icons[index] {
-                send(self.status_icon, STM_SETICON, icon.0 as usize, 0);
-            }
-            // The title's colour comes with the light.
-            unsafe {
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                    Some(self.status_title),
-                    None,
-                    true,
-                );
-            }
-        }
-        if ui::text(self.status_title) != title {
-            ui::set_text(self.status_title, &title);
-        }
-        let s = &engine.settings;
-        let detail = match (&engine.status, &engine.plan) {
-            (Status::Problem(why), _) => why.clone(),
-            (_, Some(plan)) => plan_text(plan, s),
-            _ => "Getting ready…".into(),
-        };
-        if ui::text(self.status_detail) != detail {
-            ui::set_text(self.status_detail, &detail);
-        }
-        let kept = engine.kept_seconds();
-        let mut hint = match engine.status {
-            Status::Recording => format!(
-                "Keeps the last {} ({} so far). {} saves the last {}.",
-                minutes(s.keep_minutes),
-                length_text(kept as f64),
-                s.save_hotkey.text(),
-                seconds_text(s.clip_seconds)
-            ),
-            Status::Paused => format!(
-                "{} resumes. Clips can still be saved from before the pause.",
-                s.pause_hotkey.text()
-            ),
-            _ => String::new(),
-        };
-        if engine.mic_muted.load(std::sync::atomic::Ordering::Relaxed) && s.mic {
-            hint.push_str("  Microphone muted.");
-        }
-        if problem_keys {
-            hint.push_str("  A hotkey could not be set; see Hotkeys and saving.");
-        }
-        if ui::text(self.status_hint) != hint {
-            ui::set_text(self.status_hint, &hint);
-        }
+        let name_screen = self.screens.len() > 1;
+        scene::set_status(status_view(engine, problem_keys, name_screen));
+        let length = minutes(engine.settings.keep_minutes);
+        ui::set_text(self.home.save, &format!("Save last {length}"));
         let pause = if engine.is_paused() {
             "Resume"
         } else {
             "Pause"
         };
-        if ui::text(self.pause) != pause {
-            ui::set_text(self.pause, pause);
-        }
+        ui::set_text(self.home.pause, pause);
         let (_, in_ram) = deskreplay::win::metrics::process_memory();
-        let mut memory = format!("DeskReplay is using {} of RAM.", size_text(in_ram));
+        let mut memory = format!("Using {} of RAM", size_text(in_ram));
         if let Some(rate) = engine.pictures_per_second() {
-            memory.push_str(&format!("  New pictures: {rate} a second."));
+            memory.push_str(&format!("\n{rate} new pictures a second"));
         }
-        ui::set_text(self.memory, &memory);
+        scene::set_memory(memory);
     }
 
     pub fn refresh_clips(&mut self, folder: &std::path::Path, select: Option<&std::path::Path>) {
@@ -927,8 +1023,8 @@ impl MainWindow {
         if let Some(row) = select.and_then(|p| self.clips.iter().position(|c| c.path == p)) {
             self.list.select(row);
         }
-        if self.page() == 0 {
-            ui::show(self.empty, self.clips.is_empty());
+        scene::set_clips_empty(self.clips.is_empty());
+        if self.page() == PAGE_HOME {
             ui::show(self.list.0, !self.clips.is_empty());
         }
         self.refresh_clip_buttons();
@@ -936,14 +1032,14 @@ impl MainWindow {
 
     pub fn refresh_clip_buttons(&self) {
         let any = self.list.selected().is_some();
-        for button in &self.clip_buttons {
+        for button in &self.home.clip_buttons {
             ui::enable(*button, any);
         }
     }
 
     /// The boxes where hotkeys are chosen.
     pub fn hotkey_boxes(&self) -> [HWND; 3] {
-        [self.save_key, self.pause_key, self.mic_key]
+        [self.keys.save, self.keys.pause, self.keys.mic]
     }
 
     pub fn selected_clip(&self) -> Option<&ClipFile> {
@@ -953,16 +1049,84 @@ impl MainWindow {
 
 impl Drop for MainWindow {
     fn drop(&mut self) {
-        for font in self.fonts {
-            let _ = unsafe { DeleteObject(font.into()) };
-        }
-        for icon in self.icons.iter().flatten() {
-            let _ = unsafe { DestroyIcon(*icon) };
-        }
+        // The fonts go with the scene, after the controls that use them.
+        scene::install(None);
     }
 }
 
-fn plan_text(plan: &Plan, s: &Settings) -> String {
+fn chip_note(chip: ChipChoice) -> &'static str {
+    match chip {
+        ChipChoice::Auto => "Desktop chip on the desktop, game chip in games.",
+        ChipChoice::Desktop => "Saves battery, but uses more RAM.",
+        ChipChoice::Game => "Uses the least RAM, but keeps that chip awake.",
+    }
+}
+
+fn capture_note(capture: CaptureChoice) -> &'static str {
+    match capture {
+        CaptureChoice::Auto => "Picks what works best on this PC.",
+        CaptureChoice::Wgc => "Works with every chip.",
+        CaptureChoice::Duplication => "No mouse pointer; desktop chip only.",
+    }
+}
+
+/// What the state card on Home shows; the screen is named only when there are more.
+fn status_view(engine: &Engine, problem_keys: bool, name_screen: bool) -> scene::Status {
+    let s = &engine.settings;
+    let (tone, title) = match &engine.status {
+        Status::Recording => (Tone::Recording, "Recording"),
+        Status::Starting => (Tone::Quiet, "Starting…"),
+        Status::Paused => (Tone::Quiet, "Paused"),
+        Status::Asleep => (Tone::Quiet, "Paused while the PC sleeps"),
+        Status::Problem(_) => (Tone::Problem, "Not recording right now"),
+    };
+    let detail = match (&engine.status, &engine.plan) {
+        (Status::Problem(why), _) => why.clone(),
+        (_, Some(plan)) => plan_text(plan, s, name_screen),
+        _ => "Getting ready…".into(),
+    };
+    let length = u64::from(s.replay_seconds());
+    let (filled, amount) = replay_amount(engine.kept_seconds(), length);
+    let recording = matches!(engine.status, Status::Recording);
+    let label = match &engine.status {
+        Status::Recording if filled >= 1.0 => "Replay ready",
+        Status::Recording => "Filling the replay",
+        Status::Starting => "Starting",
+        Status::Paused | Status::Asleep => "Replay paused",
+        Status::Problem(_) => "No replay right now",
+    };
+    let mut hint = match engine.status {
+        Status::Recording if s.save_hotkey.is_set() => format!(
+            "{} saves the last {} from any game or app.",
+            s.save_hotkey.text(),
+            minutes(s.keep_minutes)
+        ),
+        Status::Recording => "Set a save hotkey on the Hotkeys page to save from games.".into(),
+        Status::Paused if s.pause_hotkey.is_set() => format!(
+            "{} resumes. Clips can still be saved from before the pause.",
+            s.pause_hotkey.text()
+        ),
+        Status::Paused => "Clips can still be saved from before the pause.".into(),
+        _ => String::new(),
+    };
+    if engine.mic_muted.load(std::sync::atomic::Ordering::Relaxed) && s.mic {
+        hint.push_str(" Microphone muted.");
+    }
+    if problem_keys {
+        hint.push_str(" A hotkey could not be set; see Hotkeys.");
+    }
+    scene::Status {
+        tone,
+        title: title.into(),
+        detail,
+        label: label.into(),
+        amount: if recording { amount } else { String::new() },
+        filled: if recording { filled } else { 0.0 },
+        hint: hint.trim().to_string(),
+    }
+}
+
+fn plan_text(plan: &Plan, s: &Settings, name_screen: bool) -> String {
     let method = match plan.method {
         Method::Wgc => "",
         Method::Duplication => " (Desktop Duplication)",
@@ -973,10 +1137,26 @@ fn plan_text(plan: &Plan, s: &Settings) -> String {
         (false, true) => "microphone only",
         (false, false) => "no sound",
     };
+    let screen = if name_screen {
+        format!("{} · ", plan.screen.name)
+    } else {
+        String::new()
+    };
     format!(
-        "{}{method}, {}×{} at {} FPS, on {}, with {sound}.",
-        plan.screen.name, plan.size.0, plan.size.1, s.fps, plan.chip.name
+        "{screen}{}×{} at {} FPS · {}{method} · {sound}",
+        plan.size.0,
+        plan.size.1,
+        s.fps,
+        plain_name(&plan.chip.name)
     )
+}
+
+/// A chip's name without its trademark signs, which only take room.
+fn plain_name(name: &str) -> String {
+    let name = ["(R)", "(TM)", "®", "™"]
+        .iter()
+        .fold(name.to_string(), |n, mark| n.replace(mark, ""));
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn saved_text(time: std::time::SystemTime) -> String {
@@ -1003,4 +1183,69 @@ fn saved_text(time: std::time::SystemTime) -> String {
         "{:04}-{:02}-{:02} {:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_replay_fills_up_to_its_length_and_then_stays_full() {
+        assert_eq!(replay_amount(0, 120), (0.0, "0:00 of 2:00".to_string()));
+        let (filled, words) = replay_amount(42, 120);
+        assert!((filled - 0.35).abs() < 1e-6);
+        assert_eq!(words, "0:42 of 2:00");
+        assert_eq!(replay_amount(120, 120), (1.0, "2:00 of 2:00".to_string()));
+        assert_eq!(replay_amount(500, 120), (1.0, "2:00 of 2:00".to_string()));
+    }
+
+    #[test]
+    fn chip_names_lose_their_trademark_signs() {
+        assert_eq!(plain_name("Intel(R) UHD Graphics"), "Intel UHD Graphics");
+        assert_eq!(plain_name("Intel® Core™ i5"), "Intel Core i5");
+        let nvidia = "NVIDIA GeForce RTX 3060 Laptop GPU";
+        assert_eq!(plain_name(nvidia), nvidia);
+    }
+
+    #[test]
+    fn a_replay_of_no_length_shows_an_empty_bar() {
+        assert_eq!(replay_amount(10, 0), (0.0, "0:00 of 0:00".to_string()));
+    }
+
+    #[test]
+    fn settings_rows_stack_down_the_page_and_fit_above_the_bar() {
+        let mut stack = Stack::new();
+        stack.card(Some("One"), &[("a", ""), ("b", "")]);
+        stack.card(Some("Two"), &[("c", ""), ("d", ""), ("e", "")]);
+        let (first, second) = (&stack.cards[0], &stack.cards[1]);
+        assert_eq!(first.heading.as_ref().map(|h| h.1), Some(TOP));
+        assert_eq!(first.area.1, TOP + HEADING_H);
+        assert_eq!(first.rows[1].top, first.rows[0].top + ROW_H);
+        assert_eq!(
+            second.area.1,
+            first.area.1 + first.area.3 + CARD_GAP + HEADING_H
+        );
+        let (left, middle) = stack.control(1, 100);
+        assert_eq!(left, X + W - PAD - 100);
+        assert_eq!(middle, stack.cards[1].rows[1].top + ROW_H / 2);
+        assert_eq!(stack.cards[1].rows[1].text_right, left - PAD);
+        // The tallest page, Saving, ends above the bar that offers to apply changes.
+        let mut saving = Stack::new();
+        saving.card(Some("x"), &[("a", ""), ("b", ""), ("c", ""), ("d", "")]);
+        saving.card(Some("y"), &[("e", ""), ("f", ""), ("g", "")]);
+        assert!(saving.y < scene::BAR.1, "{} runs into the bar", saving.y);
+    }
+
+    #[test]
+    fn a_row_that_is_not_there_still_gets_a_place_instead_of_failing() {
+        let mut stack = Stack::new();
+        assert_eq!(stack.control(0, 100), (X + W - PAD - 100, TOP + ROW_H / 2));
+        stack.card(None, &[("a", "")]);
+        let (left, middle) = stack.field(5, 100);
+        assert_eq!(left, X + W - PAD - 100);
+        assert_eq!(middle, stack.y + ROW_H / 2);
+        let (_, middle) = stack.field(0, 100);
+        let row = &stack.cards[0].rows[0];
+        assert_eq!(row.field, Some((left, middle - 16, 100, 32)));
+    }
 }

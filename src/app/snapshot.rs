@@ -14,7 +14,7 @@ use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, PW_RENDERFULLCONTENT};
 
 pub const STEP_MS: u32 = 2500;
-const PAGES: usize = 5;
+const PAGES: usize = 6;
 
 thread_local! {
     static PLAN: RefCell<Option<(PathBuf, usize)>> = const { RefCell::new(None) };

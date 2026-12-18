@@ -5,7 +5,9 @@
 //! and never across a menu, dialog or message box, because those run messages of their own.
 
 mod engine;
+mod look;
 mod report;
+mod scene;
 mod snapshot;
 mod system;
 mod tray;
@@ -19,24 +21,26 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use deskreplay::library::{length_text, size_text};
-use deskreplay::settings::{CLIP_CHOICES, Hotkey, Settings};
-use deskreplay::win::{MediaFoundation, audio, detect, keep_full_speed, use_com, use_real_pixels};
+use deskreplay::settings::{Hotkey, Settings};
+use deskreplay::win::{
+    MediaFoundation, audio, detect, keep_full_speed, use_com, use_real_pixels,
+    with_main_screen_scale,
+};
 use windows::Win32::Foundation::{
-    COLORREF, ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, GetSysColor, GetSysColorBrush, HDC, SetBkColor, SetTextColor,
-};
+use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES,
+    DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LVN_ENDLABELEDITW, LVN_ITEMCHANGED, LVN_KEYDOWN,
-    NM_DBLCLK, NMHDR, NMLVDISPINFOW, NMLVKEYDOWN, TCN_SELCHANGE,
+    NM_CUSTOMDRAW, NM_DBLCLK, NMCUSTOMDRAW, NMHDR, NMLVDISPINFOW, NMLVKEYDOWN,
 };
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
     VK_DELETE, VK_F2,
@@ -86,8 +90,6 @@ const LATER_WAKE: u8 = 2;
 const LATER_SCREENS: u8 = 4;
 const LATER_TASKBAR: u8 = 8;
 
-const HINT_GREY: COLORREF = COLORREF(0x00606060);
-
 struct App {
     host: HWND,
     engine: Engine,
@@ -107,17 +109,8 @@ struct App {
     renaming: Option<PathBuf>,
 }
 
-/// What the colour handler needs, kept apart from `App` so painting never waits on it.
-#[derive(Default)]
-struct Colours {
-    title: HWND,
-    title_colour: COLORREF,
-    hints: Vec<HWND>,
-}
-
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
-    static COLOURS: RefCell<Colours> = RefCell::new(Colours::default());
     static MAIN: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
     static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static LATER: Cell<u8> = const { Cell::new(0) };
@@ -164,11 +157,7 @@ pub fn run() -> i32 {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
     let controls = INITCOMMONCONTROLSEX {
         dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_LISTVIEW_CLASSES
-            | ICC_TAB_CLASSES
-            | ICC_BAR_CLASSES
-            | ICC_HOTKEY_CLASS
-            | ICC_STANDARD_CLASSES,
+        dwICC: ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES | ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES,
     };
     let _ = unsafe { InitCommonControlsEx(&controls) };
     let _media = match MediaFoundation::start() {
@@ -188,7 +177,10 @@ pub fn run() -> i32 {
         return 1;
     };
     start_app(host);
-    if snapshot_dir.is_some() || !background {
+    if snapshot_dir.is_some() {
+        // Off screen and without the focus, so a game being played is not disturbed.
+        open_window_quietly();
+    } else if !background {
         open_window(0);
     }
     if let Some(dir) = snapshot_dir {
@@ -208,8 +200,11 @@ fn create_host() -> Option<HWND> {
         ..Default::default()
     };
     unsafe { RegisterClassExW(&class) };
-    let icon = tray::dot(Light::Recording, unsafe { GetSystemMetrics(SM_CXICON) });
-    window::register(Some(window_proc), icon);
+    // Drawn at exactly the sizes Windows shows them, so they are sharp. They last as long as
+    // the app.
+    let (small, big) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CXICON)) };
+    let icon = |size| tray::icon(Light::Recording, size);
+    window::register(Some(window_proc), icon(small), icon(big));
     TASKBAR_CREATED.set(unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) });
     // A hidden ordinary window, not a message-only one: only these hear about sleep,
     // screen changes, sign-out and Explorer restarting.
@@ -379,12 +374,6 @@ impl App {
         let problem_keys = !self.key_problems.is_empty();
         if let Some(window) = &mut self.window {
             window.refresh_status(&self.engine, problem_keys);
-            let colour = window.title_colour;
-            COLOURS.with(|c| {
-                if let Ok(mut c) = c.try_borrow_mut() {
-                    c.title_colour = colour;
-                }
-            });
         }
     }
 
@@ -476,25 +465,17 @@ impl App {
             enabled: false,
         }];
         items.push(Item::Separator);
-        for (i, seconds) in CLIP_CHOICES.iter().enumerate() {
-            let length = if *seconds < 60 {
-                format!("{seconds} s")
-            } else {
-                format!("{} min", seconds / 60)
-            };
-            let key = if *seconds == s.clip_seconds && s.save_hotkey.is_set() {
-                format!("\t{}", s.save_hotkey.text())
-            } else {
-                String::new()
-            };
-            let text = format!("Save the last {length}{key}");
-            items.push(Item::Command {
-                id: MENU_SAVE + i as u32,
-                text,
-                checked: false,
-                enabled: true,
-            });
-        }
+        let key = if s.save_hotkey.is_set() {
+            format!("\t{}", s.save_hotkey.text())
+        } else {
+            String::new()
+        };
+        items.push(Item::Command {
+            id: MENU_SAVE,
+            text: format!("Save the last {} min{key}", s.keep_minutes),
+            checked: false,
+            enabled: true,
+        });
         items.push(Item::Separator);
         let pause = Item::Command {
             id: MENU_PAUSE,
@@ -554,6 +535,12 @@ impl App {
             };
             self.tray.balloon("DeskReplay", text, false);
         }
+    }
+
+    /// Saves the whole replay: the desktop and games keep and save the same length.
+    fn save_replay(&mut self) {
+        let seconds = self.engine.settings.replay_seconds();
+        self.save(seconds);
     }
 
     fn save(&mut self, seconds: u32) {
@@ -738,9 +725,8 @@ fn show_menu(host: HWND) {
         return;
     };
     match chosen {
-        id if (MENU_SAVE..MENU_SAVE + CLIP_CHOICES.len() as u32).contains(&id) => {
-            let seconds = CLIP_CHOICES[(id - MENU_SAVE) as usize];
-            with_app(|app| app.save(seconds));
+        MENU_SAVE => {
+            with_app(App::save_replay);
         }
         MENU_PAUSE => {
             with_app(|app| app.toggle_pause(false));
@@ -778,10 +764,7 @@ fn on_hotkey(id: i32, lparam: LPARAM) {
     }
     with_app(|app| {
         match id {
-            HOTKEY_SAVE => {
-                let seconds = app.engine.settings.clip_seconds;
-                app.save(seconds);
-            }
+            HOTKEY_SAVE => app.save_replay(),
             HOTKEY_PAUSE => app.toggle_pause(true),
             HOTKEY_MIC => app.toggle_mic(),
             _ => {}
@@ -891,38 +874,56 @@ fn snapshot_step(host: HWND) {
 // ---- The main window ----
 
 fn open_window(page: usize) {
+    let Some(hwnd) = make_window(page) else {
+        return;
+    };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// For snapshots: the window opens far off screen, behind everything, and never takes the
+/// focus. Its pictures come from the window itself, so they are the same.
+fn open_window_quietly() {
+    let Some(hwnd) = make_window(0) else { return };
+    let flags = SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+        let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), -32000, -32000, 0, 0, flags);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+
+/// Makes the main window showing `page`, or brings back the one already open; returns a new
+/// one, still hidden.
+fn make_window(page: usize) -> Option<HWND> {
     let existing = with_app(|app| app.window.as_ref().map(|w| w.hwnd)).flatten();
     if let Some(hwnd) = existing {
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
         }
-        return;
+        return None;
     }
-    let Some(settings) = with_app(|app| app.engine.settings.clone()) else {
-        return;
-    };
+    let settings = with_app(|app| app.engine.settings.clone())?;
     let found = Choices {
         screens: detect::screens().unwrap_or_default(),
         chips: detect::chips().unwrap_or_default(),
         mics: audio::microphones().unwrap_or_default(),
         speakers: audio::default_device(true).ok().map(|d| d.name),
     };
-    let Some(window) = MainWindow::create(&settings, found) else {
+    let made = with_main_screen_scale(|| MainWindow::create(&settings, found));
+    let Some(window) = made else {
         system::log("the main window could not be made");
-        return;
+        return None;
     };
     let hwnd = window.hwnd;
-    COLOURS.with(|c| {
-        *c.borrow_mut() = Colours {
-            title: window.status_title,
-            title_colour: window.title_colour,
-            hints: window.hints.clone(),
+    let mut waiting = Some(window);
+    let placed = with_app(|app| {
+        let Some(mut window) = waiting.take() else {
+            return;
         };
-    });
-    with_app(|app| {
         let folder = app.engine.clips_folder();
-        let mut window = window;
         window.refresh_clips(&folder, None);
         window.set_key_problems(&app.key_problems);
         window.select_page(page);
@@ -930,11 +931,16 @@ fn open_window(page: usize) {
         app.tip.clear();
         app.refresh();
     });
-    MAIN.set(hwnd);
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+    if placed.is_none() {
+        // The app was busy, so the window could not be handed over: take it down whole
+        // rather than leave an empty one. Its fonts go after it.
+        system::log("the main window could not be set up");
+        let _ = unsafe { DestroyWindow(hwnd) };
+        drop(waiting);
+        return None;
     }
+    MAIN.set(hwnd);
+    Some(hwnd)
 }
 
 /// Closes the main window; with `ask`, offers to keep changes not yet applied.
@@ -964,7 +970,6 @@ fn close_window(ask: bool) {
     }
     let window = with_app(|app| app.window.take()).flatten();
     MAIN.set(HWND(std::ptr::null_mut()));
-    COLOURS.with(|c| *c.borrow_mut() = Colours::default());
     if let Some(window) = window {
         let _ = unsafe { DestroyWindow(window.hwnd) };
         // The fonts go after the controls that use them.
@@ -988,14 +993,28 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_CTLCOLORSTATIC => {
-            return colour_static(HDC(wparam.0 as *mut _), HWND(lparam.0 as *mut _));
+        WM_PAINT => {
+            scene::paint(hwnd);
+            return LRESULT(0);
         }
+        // Everything is painted off screen in WM_PAINT; erasing first would flicker.
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_DRAWITEM => {
+            // SAFETY: for WM_DRAWITEM, lparam points at a DRAWITEMSTRUCT that stays valid for
+            // the duration of this call.
+            scene::draw_item(unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) });
+            return LRESULT(1);
+        }
+        WM_CTLCOLORSTATIC => return look::on_card(HDC(wparam.0 as *mut _)),
         WM_CLOSE => {
             close_window(true);
             return LRESULT(0);
         }
         WM_COMMAND => {
+            let control = HWND(lparam.0 as *mut _);
+            if (wparam.0 >> 16) as u32 == BN_CLICKED && !control.is_invalid() {
+                look::flip(control);
+            }
             on_command((wparam.0 & 0xFFFF) as i32);
             return LRESULT(0);
         }
@@ -1013,36 +1032,20 @@ unsafe extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-fn colour_static(hdc: HDC, control: HWND) -> LRESULT {
-    let colour = COLOURS.with(|c| {
-        let c = c.try_borrow().ok()?;
-        if control == c.title {
-            Some(c.title_colour)
-        } else if c.hints.contains(&control) {
-            Some(HINT_GREY)
-        } else {
-            None
-        }
-    });
-    unsafe {
-        SetBkColor(hdc, COLORREF(GetSysColor(COLOR_WINDOW)));
-        if let Some(colour) = colour {
-            SetTextColor(hdc, colour);
-        }
-        LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize)
-    }
-}
-
 fn on_command(id: i32) {
     use window::*;
-    if let Some(i) = ID_SAVE.iter().position(|x| *x == id) {
-        with_app(|app| {
-            app.save(CLIP_CHOICES[i]);
-            app.refresh();
-        });
+    let pages = ID_NAV..ID_NAV + PAGE_PC as i32 + 1;
+    if pages.contains(&id) {
+        show_page((id - ID_NAV) as usize);
         return;
     }
     match id {
+        ID_SAVE => {
+            with_app(|app| {
+                app.save_replay();
+                app.refresh();
+            });
+        }
         ID_PAUSE => {
             with_app(|app| {
                 app.toggle_pause(false);
@@ -1072,19 +1075,12 @@ fn on_command(id: i32) {
 
 /// Safety: `lparam` must be the WM_NOTIFY parameter that `header` was read from.
 unsafe fn on_notify(header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
-    use window::{ID_LIST, ID_TABS};
+    use window::{ID_LIST, ID_SLIDER_MIC, ID_SLIDER_SYSTEM};
     match (header.idFrom as i32, header.code) {
-        (ID_TABS, TCN_SELCHANGE) => {
-            let page = with_app(|app| {
-                let window = app.window.as_ref()?;
-                let page = window.page();
-                window.show_page(page);
-                Some(page)
-            })
-            .flatten();
-            if page == Some(window::PAGE_PC) {
-                start_report();
-            }
+        (ID_SLIDER_SYSTEM | ID_SLIDER_MIC, NM_CUSTOMDRAW) => {
+            // SAFETY: NM_CUSTOMDRAW from a slider carries an NMCUSTOMDRAW.
+            let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+            return Some(look::draw_slider(draw, unsafe { GetDpiForSystem() }));
         }
         (ID_LIST, LVN_ITEMCHANGED) => {
             with_app(|app| app.window.as_ref().map(MainWindow::refresh_clip_buttons));
@@ -1116,6 +1112,14 @@ unsafe fn on_notify(header: &NMHDR, lparam: LPARAM) -> Option<LRESULT> {
         _ => {}
     }
     None
+}
+
+/// Shows a page picked in the side menu; This PC looks at the PC afresh.
+fn show_page(page: usize) {
+    with_app(|app| app.window.as_ref().map(|w| w.show_page(page)));
+    if page == window::PAGE_PC {
+        start_report();
+    }
 }
 
 fn settings_changed() {

@@ -61,6 +61,22 @@ pub fn use_real_pixels() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// Runs `make` so that the windows it makes follow the scale of the main screen only. The
+/// main window is drawn for that one scale; on a screen with another scale Windows then
+/// stretches the whole window, instead of resizing only its Windows-made parts and leaving
+/// the drawn ones out of line with them.
+pub fn with_main_screen_scale<R>(make: impl FnOnce() -> R) -> R {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_SYSTEM_AWARE, SetThreadDpiAwarenessContext,
+    };
+    let before = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE) };
+    let made = make();
+    if !before.0.is_null() {
+        unsafe { SetThreadDpiAwarenessContext(before) };
+    }
+    made
+}
+
 /// Asks Windows not to slow this program down to save power, which Windows 11 may do to a
 /// program with no visible window. A precaution: one background test once got about one
 /// picture a second, but that could not be repeated, and side-by-side runs with and without

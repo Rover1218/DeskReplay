@@ -1,10 +1,7 @@
 //! Helpers for the standard Windows controls the window is built from.
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, FF_DONTCARE, FW_NORMAL,
-    FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -12,38 +9,13 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use deskreplay::settings::Hotkey;
 
-/// Static control styles and the slider's "get position" message, as Windows defines them.
-pub const SS_LEFT: u32 = 0;
-pub const SS_ICON: u32 = 3;
-pub const SS_NOPREFIX: u32 = 0x80;
-pub const SS_CENTERIMAGE: u32 = 0x200;
+use super::look::{self, Kind};
+
+/// The slider's "get position" message, as Windows defines it.
 const TBM_GETPOS: u32 = WM_USER;
 
 pub fn send(hwnd: HWND, message: u32, w: usize, l: isize) -> isize {
     unsafe { SendMessageW(hwnd, message, Some(WPARAM(w)), Some(LPARAM(l))).0 }
-}
-
-pub fn font(points: i32, dpi: u32, bold: bool) -> HFONT {
-    let height = -(points * dpi as i32 / 72);
-    let weight = if bold { FW_SEMIBOLD } else { FW_NORMAL };
-    unsafe {
-        CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            weight.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            FF_DONTCARE.0 as u32,
-            w!("Segoe UI"),
-        )
-    }
 }
 
 /// Places controls in logical pixels; they are scaled to the screen's text size.
@@ -55,7 +27,7 @@ pub struct Builder {
 
 impl Builder {
     pub fn px(&self, v: i32) -> i32 {
-        v * self.dpi as i32 / 96
+        look::scale(v, self.dpi)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -89,36 +61,38 @@ impl Builder {
         hwnd
     }
 
-    pub fn label(&self, text: &str, rect: (i32, i32, i32, i32)) -> HWND {
-        self.add(w!("STATIC"), text, SS_LEFT | SS_NOPREFIX, 0, rect, 0)
+    /// A button the window draws itself, with an icon from the icon font if `glyph` is given.
+    pub fn owner(
+        &self,
+        kind: Kind,
+        text: &str,
+        rect: (i32, i32, i32, i32),
+        id: i32,
+        glyph: Option<char>,
+    ) -> HWND {
+        let style = BS_OWNERDRAW as u32 | WS_TABSTOP.0;
+        let hwnd = self.add(w!("BUTTON"), text, style, 0, rect, id);
+        look::style(hwnd, kind, glyph);
+        hwnd
     }
 
-    pub fn button(&self, text: &str, rect: (i32, i32, i32, i32), id: i32) -> HWND {
-        self.add(
-            w!("BUTTON"),
-            text,
-            BS_PUSHBUTTON as u32 | WS_TABSTOP.0,
-            0,
-            rect,
-            id,
-        )
+    /// An on/off switch.
+    pub fn toggle(&self, rect: (i32, i32, i32, i32), id: i32) -> HWND {
+        self.owner(Kind::Toggle, "", rect, id, None)
     }
 
-    pub fn check(&self, text: &str, rect: (i32, i32, i32, i32), id: i32) -> HWND {
-        self.add(
-            w!("BUTTON"),
-            text,
-            BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
-            0,
-            rect,
-            id,
-        )
-    }
-
-    pub fn combo(&self, rect: (i32, i32, i32, i32), id: i32) -> HWND {
-        let (x, y, w, _) = rect;
+    /// A drop-down list, centred top to bottom on `middle`; its list may be wider than it.
+    pub fn combo(&self, (x, middle, w): (i32, i32, i32), list_w: i32, id: i32) -> HWND {
         let style = CBS_DROPDOWNLIST as u32 | WS_VSCROLL.0 | WS_TABSTOP.0;
-        self.add(w!("COMBOBOX"), "", style, 0, (x, y, w, 300), id)
+        let hwnd = self.add(w!("COMBOBOX"), "", style, 0, (x, middle, w, 300), id);
+        send(hwnd, CB_SETDROPPEDWIDTH, self.px(list_w.max(w)) as usize, 0);
+        let mut rect = RECT::default();
+        let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
+        let height = rect.bottom - rect.top;
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let top = self.px(middle) - height / 2;
+        let _ = unsafe { SetWindowPos(hwnd, None, self.px(x), top, 0, 0, flags) };
+        hwnd
     }
 
     pub fn slider(&self, rect: (i32, i32, i32, i32), id: i32, max: u32) -> HWND {
@@ -131,14 +105,16 @@ impl Builder {
     }
 
     pub fn hotkey(&self, rect: (i32, i32, i32, i32), id: i32) -> HWND {
-        self.add(
-            HOTKEY_CLASSW,
-            "",
-            WS_TABSTOP.0,
-            WS_EX_CLIENTEDGE.0,
-            rect,
-            id,
-        )
+        let hwnd = self.add(HOTKEY_CLASSW, "", WS_TABSTOP.0, 0, rect, id);
+        // Windows gives it a sunken border of its own; the window draws a box around it
+        // instead.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & !(WS_EX_CLIENTEDGE.0 as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, flags);
+        }
+        hwnd
     }
 }
 
@@ -180,14 +156,6 @@ pub fn fill_combo(hwnd: HWND, items: &[String], selected: usize) {
 
 pub fn combo_index(hwnd: HWND) -> usize {
     send(hwnd, CB_GETCURSEL, 0, 0).max(0) as usize
-}
-
-pub fn set_checked(hwnd: HWND, on: bool) {
-    send(hwnd, BM_SETCHECK, if on { 1 } else { 0 }, 0);
-}
-
-pub fn checked(hwnd: HWND) -> bool {
-    send(hwnd, BM_GETCHECK, 0, 0) == 1
 }
 
 pub fn set_slider(hwnd: HWND, value: u32) {
@@ -250,14 +218,8 @@ impl List {
         columns: &[(&str, i32, Align)],
     ) -> Self {
         let style = LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_EDITLABELS;
-        let hwnd = b.add(
-            WC_LISTVIEWW,
-            "",
-            style | WS_TABSTOP.0,
-            WS_EX_CLIENTEDGE.0,
-            rect,
-            id,
-        );
+        // No border of its own: it sits inside a card.
+        let hwnd = b.add(WC_LISTVIEWW, "", style | WS_TABSTOP.0, 0, rect, id);
         let extended = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER;
         send(
             hwnd,

@@ -127,10 +127,9 @@ pub struct Settings {
     pub max_height: u32,
     pub fps: u32,
     pub quality: Quality,
-    /// How much recording is kept, in minutes.
+    /// The replay length, in minutes: how much recording is kept, and how much a save
+    /// writes, for the desktop and games alike.
     pub keep_minutes: u32,
-    /// Length saved by the hotkey, in seconds.
-    pub clip_seconds: u32,
     pub show_cursor: bool,
     pub system_sound: bool,
     /// Percent, 100 is unchanged.
@@ -157,7 +156,6 @@ pub struct Settings {
 pub const FPS_CHOICES: [u32; 2] = [30, 60];
 pub const HEIGHT_CHOICES: [u32; 4] = [0, 1440, 1080, 720];
 pub const KEEP_CHOICES: [u32; 7] = [1, 2, 3, 5, 10, 15, 20];
-pub const CLIP_CHOICES: [u32; 4] = [30, 60, 120, 300];
 pub const MAX_SYSTEM_VOLUME: u32 = 200;
 pub const MAX_MIC_VOLUME: u32 = 400;
 
@@ -170,8 +168,7 @@ impl Default for Settings {
             max_height: 1080,
             fps: 60,
             quality: Quality::High,
-            keep_minutes: 5,
-            clip_seconds: 60,
+            keep_minutes: 2,
             show_cursor: true,
             system_sound: true,
             system_volume: 100,
@@ -202,17 +199,19 @@ fn nearest(choices: &[u32], value: u32) -> u32 {
 impl Settings {
     /// Brings every value back into the range the app supports.
     pub fn corrected(self) -> Self {
-        let clip_seconds = nearest(&CLIP_CHOICES, self.clip_seconds);
-        let keep_minutes = nearest(&KEEP_CHOICES, self.keep_minutes).max(clip_seconds.div_ceil(60));
         Self {
             fps: nearest(&FPS_CHOICES, self.fps),
             max_height: nearest(&HEIGHT_CHOICES, self.max_height),
-            keep_minutes,
-            clip_seconds,
+            keep_minutes: nearest(&KEEP_CHOICES, self.keep_minutes),
             system_volume: self.system_volume.min(MAX_SYSTEM_VOLUME),
             mic_volume: self.mic_volume.min(MAX_MIC_VOLUME),
             ..self
         }
+    }
+
+    /// How long a saved clip is: the whole replay.
+    pub fn replay_seconds(&self) -> u32 {
+        self.keep_minutes.saturating_mul(60)
     }
 
     /// Reads the settings; a missing or broken file gives the defaults.
@@ -282,11 +281,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_record_1080p60_high_and_keep_five_minutes() {
+    fn defaults_record_1080p60_high_and_keep_a_two_minute_replay() {
         let s = Settings::default();
         assert_eq!(
             (s.max_height, s.fps, s.quality, s.keep_minutes),
-            (1080, 60, Quality::High, 5)
+            (1080, 60, Quality::High, 2)
+        );
+        assert_eq!(s.replay_seconds(), 120);
+        let huge = Settings {
+            keep_minutes: u32::MAX,
+            ..Settings::default()
+        };
+        assert_eq!(
+            huge.replay_seconds(),
+            u32::MAX,
+            "no wrap past the largest number"
         );
         assert_eq!(s.save_hotkey.text(), "Ctrl+Shift+F10");
         assert_eq!(s.pause_hotkey.text(), "Ctrl+Shift+F9");
@@ -300,31 +309,23 @@ mod tests {
             max_height: 1000,
             keep_minutes: 99,
             mic_volume: 5000,
-            clip_seconds: 7,
             ..Settings::default()
         }
         .corrected();
         assert_eq!(
-            (
-                s.fps,
-                s.max_height,
-                s.keep_minutes,
-                s.mic_volume,
-                s.clip_seconds
-            ),
-            (60, 1080, 20, 400, 30)
+            (s.fps, s.max_height, s.keep_minutes, s.mic_volume),
+            (60, 1080, 20, 400)
         );
     }
 
     #[test]
-    fn keeps_at_least_as_much_as_one_clip_needs() {
-        let s = Settings {
-            keep_minutes: 1,
-            clip_seconds: 300,
-            ..Settings::default()
-        }
-        .corrected();
-        assert_eq!(s.keep_minutes, 5);
+    fn a_file_from_before_the_single_replay_length_keeps_its_length() {
+        let dir = std::env::temp_dir().join(format!("deskreplay-length-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"keep_minutes": 5, "clip_seconds": 60}"#).unwrap();
+        assert_eq!(Settings::load(&path).replay_seconds(), 300);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -370,7 +371,7 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default());
         std::fs::write(&path, r#"{"fps": 30, "unknown_old_option": 1}"#).unwrap();
         let s = Settings::load(&path);
-        assert_eq!((s.fps, s.keep_minutes), (30, 5));
+        assert_eq!((s.fps, s.keep_minutes), (30, 2));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
