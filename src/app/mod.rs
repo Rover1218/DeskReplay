@@ -4,6 +4,7 @@
 //! All state lives in `APP` on the UI thread. It is only ever borrowed with `try_borrow_mut`
 //! and never across a menu, dialog or message box, because those run messages of their own.
 
+mod choices;
 mod cliplist;
 mod combo;
 mod engine;

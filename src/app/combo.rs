@@ -33,7 +33,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use super::look::{self, Fonts, scale};
-use super::scene;
 use super::theme;
 
 /// Each choice's height in the list, and the list's padding, in 96-dpi units.
@@ -57,6 +56,7 @@ struct Popup {
     shown: usize,
     /// Wheel movement not yet worth a whole row; touchpads send small steps.
     wheel: i32,
+    fonts: Fonts,
 }
 
 thread_local! {
@@ -278,7 +278,8 @@ fn open(combo: HWND) {
     }
     let shown = items.len().min(MOST_SHOWN);
     let first = shown_from(selected, 0, shown);
-    let place = placed(combo, &items, shown, selected - first);
+    let fonts = Fonts::new(unsafe { GetDpiForSystem() });
+    let place = placed(combo, widest(&items, &fonts), shown, selected - first);
     let Some(window) = make_popup(combo, place) else {
         return;
     };
@@ -290,6 +291,7 @@ fn open(combo: HWND) {
             first,
             shown,
             wheel: 0,
+            fonts,
         })
     });
     unsafe {
@@ -299,15 +301,14 @@ fn open(combo: HWND) {
     redraw(combo);
 }
 
-/// Where the list of `items` goes on the screen: `shown` rows, the choice made `row` rows
-/// down.
-fn placed(combo: HWND, items: &[String], shown: usize, row: usize) -> RECT {
+/// Where the list goes on the screen: room for words `text_w` pixels wide, `shown` rows, the
+/// choice made `row` rows down.
+fn placed(combo: HWND, text_w: i32, shown: usize, row: usize) -> RECT {
     let dpi = unsafe { GetDpiForSystem() };
     let px = |v: i32| scale(v, dpi);
     let mut button = RECT::default();
     let _ = unsafe { GetWindowRect(combo, &mut button) };
     let height = px(ITEM_H) * shown as i32 + 2 * px(PADDING);
-    let text_w = scene::with_fonts(|fonts, _| widest(items, fonts)).unwrap_or(0);
     let width = (button.right - button.left).max(text_w + px(48));
     // The chosen item sits over the button, as WinUI places it.
     let offset =
@@ -477,41 +478,33 @@ fn whole_rows(turned: i32) -> (i32, i32) {
 fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let dc = unsafe { BeginPaint(hwnd, &mut ps) };
-    let view = OPEN.with(|o| {
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    OPEN.with(|o| {
         let open = o.borrow();
         let popup = open.as_ref()?;
-        let (items, selected) = COMBOS.with(|c| {
+        COMBOS.with(|c| {
             let combos = c.borrow();
             let entry = combos.get(&key(popup.combo))?;
-            Some((entry.items.clone(), entry.selected))
-        })?;
-        Some((items, selected, popup.hot, popup.first, popup.shown))
-    });
-    let mut drawn = true;
-    if let Some((items, selected, hot, first, shown)) = view {
-        let mut client = RECT::default();
-        let _ = unsafe { GetClientRect(hwnd, &mut client) };
-        drawn = scene::with_fonts(|fonts, dpi| {
             let list = List {
-                items: &items,
-                selected,
-                hot,
-                first,
-                shown,
-                dpi,
+                items: &entry.items,
+                selected: entry.selected,
+                hot: popup.hot,
+                first: popup.first,
+                shown: popup.shown,
+                dpi: unsafe { GetDpiForSystem() },
                 width: client.right,
             };
             look::off_screen(
                 dc,
                 ps.rcPaint,
                 |c| list.shapes(c),
-                |dc| list.texts(dc, fonts),
+                |dc| list.texts(dc, &popup.fonts),
             );
+            Some(())
         })
-        .is_some();
-    }
+    });
     let _ = unsafe { EndPaint(hwnd, &ps) };
-    scene::paint_again_if_busy(hwnd, drawn);
 }
 
 struct List<'a> {

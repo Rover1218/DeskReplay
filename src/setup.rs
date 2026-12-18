@@ -1,7 +1,9 @@
 //! The rules behind installing and removing the app, apart from Windows: which job a start of
 //! the program is for, and whether it starts with Windows.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::settings::{Quality, Settings};
 
 /// What a start of the program file is for. The one file is the app, its setup and its
 /// uninstaller.
@@ -25,6 +27,33 @@ impl Job {
         } else {
             Self::App
         }
+    }
+}
+
+/// What the person answered in setup. Kept apart from the other settings, because the running
+/// app can change those while setup is open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Answers {
+    pub max_height: u32,
+    pub fps: u32,
+    pub quality: Quality,
+    pub mic: bool,
+    /// None is the usual folder.
+    pub clips_folder: Option<PathBuf>,
+}
+
+impl Answers {
+    /// These settings with the answers in them.
+    pub fn put_in(&self, settings: Settings) -> Settings {
+        Settings {
+            max_height: self.max_height,
+            fps: self.fps,
+            quality: self.quality,
+            mic: self.mic,
+            clips_folder: self.clips_folder.clone(),
+            ..settings
+        }
+        .corrected()
     }
 }
 

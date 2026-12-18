@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use deskreplay::library::{self, ClipFile, length_text, size_text};
 use deskreplay::plan::{Chip, Plan, Screen};
 use deskreplay::settings::{
-    CaptureChoice, ChipChoice, FPS_CHOICES, HEIGHT_CHOICES, Hotkey, KEEP_CHOICES, MAX_MIC_VOLUME,
-    MAX_SYSTEM_VOLUME, Quality, Settings,
+    CaptureChoice, ChipChoice, Hotkey, KEEP_CHOICES, MAX_MIC_VOLUME, MAX_SYSTEM_VOLUME, Settings,
 };
 use deskreplay::win::audio::Device;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -17,6 +16,7 @@ use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
+use super::choices::{FRAME_RATE, QUALITY, RESOLUTION, resolution_note, screen_size};
 use super::cliplist::{self, ClipRow};
 use super::engine::{Engine, Status};
 use super::look::{self, Fonts, Kind, scale};
@@ -805,36 +805,14 @@ impl MainWindow {
             "Desktop Duplication",
         ];
         combo::fill(v.capture, &capture_names.map(String::from), capture);
-        let heights: Vec<String> = HEIGHT_CHOICES
-            .iter()
-            .map(|h| {
-                if *h == 0 {
-                    "Same as the screen".into()
-                } else {
-                    format!("{h}p")
-                }
-            })
-            .collect();
-        combo::fill(v.height, &heights, choices(&HEIGHT_CHOICES, s.max_height));
-        let rates: Vec<String> = FPS_CHOICES
-            .iter()
-            .rev()
-            .map(|f| format!("{f} FPS"))
-            .collect();
-        let fps_order: Vec<u32> = FPS_CHOICES.iter().rev().copied().collect();
-        combo::fill(v.fps, &rates, choices(&fps_order, s.fps));
-        let qualities = ["High", "Medium", "Low"].map(String::from);
-        combo::fill(
-            v.quality,
-            &qualities,
-            choices(&[Quality::High, Quality::Medium, Quality::Low], s.quality),
-        );
+        RESOLUTION.show(v.height, s.max_height);
+        FRAME_RATE.show(v.fps, s.fps);
+        QUALITY.show(v.quality, s.quality);
         look::set_on(v.cursor, s.show_cursor);
     }
 
     /// Reads the controls into settings, starting from `base` for anything not shown.
     pub fn read(&self, base: &Settings) -> Settings {
-        let fps_order: Vec<u32> = FPS_CHOICES.iter().rev().copied().collect();
         let (v, sound, saving) = (&self.video, &self.sound, &self.saving);
         let mic = combo::index(sound.mic_device);
         Settings {
@@ -851,9 +829,9 @@ impl MainWindow {
                 CaptureChoice::Wgc,
                 CaptureChoice::Duplication,
             ][combo::index(v.capture).min(2)],
-            max_height: HEIGHT_CHOICES[combo::index(v.height).min(HEIGHT_CHOICES.len() - 1)],
-            fps: fps_order[combo::index(v.fps).min(fps_order.len() - 1)],
-            quality: [Quality::High, Quality::Medium, Quality::Low][combo::index(v.quality).min(2)],
+            max_height: RESOLUTION.read(v.height),
+            fps: FRAME_RATE.read(v.fps),
+            quality: QUALITY.read(v.quality),
             keep_minutes: KEEP_CHOICES[combo::index(saving.keep).min(KEEP_CHOICES.len() - 1)],
             show_cursor: look::is_on(v.cursor),
             system_sound: look::is_on(sound.system),
@@ -880,14 +858,9 @@ impl MainWindow {
 
     /// Notes that follow from the choices: sizes, volumes, the folder.
     pub fn refresh_derived(&self, s: &Settings) {
-        let screen = self
-            .screens
-            .iter()
-            .find(|x| s.screen.as_ref() == Some(&x.device))
-            .or_else(|| self.screens.iter().find(|x| x.primary));
-        let screen = screen.map_or((1920, 1080), |x| x.size);
+        let screen = screen_size(&self.screens, s);
         let size = deskreplay::plan::output_size(screen, s.max_height);
-        scene::set_row(RESOLUTION_ROW, Some(&resolution_note(screen, size)), None);
+        scene::set_row(RESOLUTION_ROW, Some(&resolution_note(screen, s)), None);
         let bits = u64::from(s.bitrate(size));
         let quality = format!(
             "Records {}×{} at {:.0} Mbit/s.",
@@ -1027,16 +1000,6 @@ fn chip_note(chip: ChipChoice) -> &'static str {
     }
 }
 
-/// Names the screen's own size, so a smaller clip does not look like a fault.
-fn resolution_note(screen: (u32, u32), clip: (u32, u32)) -> String {
-    let (width, height) = screen;
-    if clip.1 < height {
-        format!("Smaller than your {width}×{height} screen, so smaller files.")
-    } else {
-        format!("Your screen's full {width}×{height}.")
-    }
-}
-
 fn capture_note(capture: CaptureChoice) -> &'static str {
     match capture {
         CaptureChoice::Auto => "Picks what works best on this PC.",
@@ -1127,16 +1090,6 @@ mod tests {
             ..s
         };
         assert!(save_hint(&none, &[]).starts_with("Set a save hotkey"));
-    }
-
-    #[test]
-    fn a_resolution_below_the_screens_says_so() {
-        let screen = (1920, 1080);
-        let note = |most| resolution_note(screen, deskreplay::plan::output_size(screen, most));
-        assert!(note(720).starts_with("Smaller than your 1920×1080 screen"));
-        for most in [0, 1080, 1440] {
-            assert_eq!(note(most), "Your screen's full 1920×1080.");
-        }
     }
 
     #[test]

@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 use deskreplay::paint::{Area, Canvas};
+use deskreplay::plan::{Screen, output_size};
 use deskreplay::settings::Settings;
-use deskreplay::setup::{Job, startup_begins_on};
-use deskreplay::win::with_main_screen_scale;
+use deskreplay::setup::{Answers, Job, startup_begins_on};
+use deskreplay::win::{detect, with_main_screen_scale};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, HBRUSH, HDC, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow,
@@ -22,32 +23,49 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
+use super::choices::{Choices, FRAME_RATE, QUALITY, RESOLUTION, resolution_note, screen_size};
 use super::install::{self, Places};
 use super::look::{self, Fonts, Kind, scale};
 use super::scene::Rect;
 use super::tray::{self, Light};
 use super::ui::{self, Builder};
-use super::{Names, snapshot, start_window_parts, startup, system, theme};
+use super::{Names, combo, snapshot, start_window_parts, startup, system, theme};
 
 /// The work is done; its result waits in the sheet.
 const WM_DONE: u32 = WM_APP + 1;
 const ID_SWITCH: i32 = 10;
+const ID_MICROPHONE: i32 = 11;
+const ID_FOLDER: i32 = 12;
+const ID_CHOICE: i32 = 13;
 const PICTURE_TIMER: usize = 1;
 const PICTURE_AFTER_MS: u32 = 1000;
 
-/// Places in the window, in 96-dpi units.
-const WIDTH: i32 = 520;
+/// Places in the window, in 96-dpi units. The card of choices grows down from `CARD_Y`, and
+/// the rest follows it.
+const WIDTH: i32 = 560;
 const MARGIN: i32 = 28;
 const INNER: i32 = WIDTH - 2 * MARGIN;
 const ICON: i32 = 48;
 const TITLE: Rect = (MARGIN + ICON + 16, 24, INNER - ICON - 16, 36);
 const SUBTITLE: Rect = (MARGIN + ICON + 16, 60, INNER - ICON - 16, 20);
 const WORDS: Rect = (MARGIN, 100, INNER, 64);
-const CARD: Rect = (MARGIN, 176, INNER, 64);
-const PLACE: Rect = (MARGIN, 250, INNER, 20);
+const CARD_Y: i32 = 176;
+/// What installing and updating ask.
+const ROWS: i32 = 6;
+const PAD: i32 = 16;
+/// A row of the card, and the least it can shrink to on a small screen.
+const ROW_H: i32 = 56;
+const LEAST_ROW_H: i32 = 42;
 const BUTTON_H: i32 = 32;
 const BUTTON_W: i32 = 112;
+const CONTROL_W: i32 = 184;
 const SWITCH_W: i32 = 96;
+/// From the card to the line under it, from the card to the buttons, and under those.
+const PLACE_GAP: i32 = 10;
+const BUTTON_GAP: i32 = 46;
+const BOTTOM: i32 = 24;
+/// A title bar with some room to spare.
+const TITLE_BAR: i32 = 40;
 
 /// Does a setup or uninstall run of the program; returns the process exit code.
 pub fn run(job: Job, args: &[String]) -> i32 {
@@ -97,7 +115,7 @@ fn without_window(job: Job) -> i32 {
     let done = if job == Job::Remove {
         install::remove(&places)
     } else {
-        install::install(&places, switch_begins_on(&places)).and_then(|()| {
+        install::install(&places, switch_begins_on(&places), None).and_then(|()| {
             install::launch(&places.program, true).map_err(|e| format!("It did not start: {e}"))
         })
     };
@@ -132,7 +150,7 @@ struct Says {
 }
 
 impl Says {
-    fn new(job: Job, updating: bool, clips: &Path) -> Self {
+    fn new(job: Job, updating: bool, clips: &Path, minutes: u32) -> Self {
         match (job, updating) {
             (Job::Remove, _) => Self {
                 title: "Remove DeskReplay?",
@@ -146,18 +164,20 @@ impl Says {
             },
             (_, true) => Self {
                 title: "Update DeskReplay",
-                words: "Your settings and clips stay as they are. If DeskReplay is saving a \
-                        clip, it finishes that first."
+                words: "Your clips stay as they are, and these are your settings now. If \
+                        DeskReplay is saving a clip, it finishes that first."
                     .into(),
                 action: "Update",
                 working: "Updating…",
             },
             (_, false) => Self {
                 title: "Install DeskReplay",
-                words: "While it runs, it records your screen and sound on this PC, so one \
-                        hotkey can save the last 2 minutes. Older parts are deleted as it \
-                        goes. Nothing is sent anywhere."
-                    .into(),
+                words: format!(
+                    "While it runs, it records your screen and sound on this PC, so one hotkey \
+                     can save the last {}. Older parts are deleted, and nothing is sent \
+                     anywhere. You can change all of this later.",
+                    minutes_text(minutes)
+                ),
                 action: "Install",
                 working: "Installing…",
             },
@@ -174,6 +194,40 @@ impl Says {
     }
 }
 
+fn minutes_text(minutes: u32) -> String {
+    if minutes == 1 {
+        "minute".into()
+    } else {
+        format!("{minutes} minutes")
+    }
+}
+
+/// A row of the card: its words, and where they stop for the control at the right.
+struct Line {
+    title: &'static str,
+    note: String,
+    right: i32,
+    /// The note is a folder, shortened in the middle when long.
+    folder: bool,
+}
+
+/// What setup asks, filled in with the settings it finds: on an update, the person's own.
+struct Asked {
+    /// The screen's size, for the notes.
+    screen: (u32, u32),
+    resolution: HWND,
+    frame_rate: HWND,
+    quality: HWND,
+    microphone: HWND,
+    change_folder: HWND,
+    start_with_windows: HWND,
+}
+
+/// Rows of the card whose notes follow the choices.
+const FOLDER_ROW: usize = 0;
+const RESOLUTION_ROW: usize = 1;
+const QUALITY_ROW: usize = 3;
+
 /// The window's state. Kept apart from its messages, and never borrowed across a message box.
 struct Sheet {
     hwnd: HWND,
@@ -183,11 +237,14 @@ struct Sheet {
     dpi: u32,
     fonts: Fonts,
     icon: Option<HICON>,
-    /// The "Start with Windows" switch; none when removing.
-    switch: Option<HWND>,
+    lines: Vec<Line>,
+    row_h: i32,
+    /// None when removing.
+    asked: Option<Asked>,
     main: HWND,
     cancel: HWND,
-    clips: PathBuf,
+    /// The settings found, and the folder picked; the other choices are in the controls.
+    settings: Settings,
     /// Where the app goes, in words.
     place: String,
     result: Option<Receiver<Result<(), String>>>,
@@ -206,23 +263,49 @@ fn with<R>(f: impl FnOnce(&mut Sheet) -> R) -> Option<R> {
 
 // ---- Making it ----
 
-fn height(job: Job) -> i32 {
-    button_y(job) + BUTTON_H + 24
+/// A row's height, so that `rows` of them leave the buttons in view on a screen with `free`
+/// units from top to bottom.
+fn row_height(rows: i32, free: i32) -> i32 {
+    let rest = TITLE_BAR + CARD_Y + BUTTON_GAP + BUTTON_H + BOTTOM;
+    ((free - rest) / rows.max(1)).clamp(LEAST_ROW_H, ROW_H)
 }
 
-fn button_y(job: Job) -> i32 {
-    if job == Job::Remove { 176 } else { 290 }
+fn button_y(rows: i32, row_h: i32) -> i32 {
+    CARD_Y + rows * row_h + if rows == 0 { 0 } else { BUTTON_GAP }
+}
+
+/// The part of the main screen that the taskbar leaves free, in pixels.
+fn free_area() -> RECT {
+    let mut area = RECT::default();
+    // SAFETY: for this question Windows writes one RECT to the place given.
+    let known = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut area).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    if known.is_err() {
+        let (w, h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        (area.right, area.bottom) = (w, h);
+    }
+    area
 }
 
 fn open(job: Job, class: PCWSTR, off_screen: bool) -> Option<HWND> {
     theme::reload();
     register(class);
+    // Asked here, because inside the next part Windows scales the sizes of other screens.
+    let screens = detect::screens().unwrap_or_default();
     let hwnd = with_main_screen_scale(|| {
         let dpi = unsafe { GetDpiForSystem() };
-        let hwnd = make_window(job, class, dpi)?;
+        let (rows, free) = (if job == Job::Remove { 0 } else { ROWS }, free_area());
+        let row_h = row_height(rows, (free.bottom - free.top) * 96 / dpi as i32);
+        let hwnd = make_window(button_y(rows, row_h) + BUTTON_H + BOTTOM, class, dpi, free)?;
         let sheet = Sheet {
             off_screen,
-            ..fill(hwnd, job, dpi)
+            ..fill(hwnd, job, dpi, row_h, &screens)
         };
         SHEET.with(|cell| *cell.borrow_mut() = Some(sheet));
         Some(hwnd)
@@ -259,24 +342,23 @@ fn register(class: PCWSTR) {
     unsafe { RegisterClassExW(&class) };
 }
 
-fn make_window(job: Job, class: PCWSTR, dpi: u32) -> Option<HWND> {
+fn make_window(height: i32, class: PCWSTR, dpi: u32, free: RECT) -> Option<HWND> {
     let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
     let mut rect = RECT {
         right: scale(WIDTH, dpi),
-        bottom: scale(height(job), dpi),
+        bottom: scale(height, dpi),
         ..Default::default()
     };
     let _ = unsafe { AdjustWindowRectExForDpi(&mut rect, style, false, WINDOW_EX_STYLE(0), dpi) };
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             class,
             w!("DeskReplay"),
             style,
-            (sw - w) / 2,
-            (sh - h) / 2,
+            (free.left + free.right - w) / 2,
+            free.top + ((free.bottom - free.top - h) / 2).max(0),
             w,
             h,
             None,
@@ -290,26 +372,100 @@ fn make_window(job: Job, class: PCWSTR, dpi: u32) -> Option<HWND> {
     Some(hwnd)
 }
 
-fn fill(hwnd: HWND, job: Job, dpi: u32) -> Sheet {
+/// Lays out the card: a row of words at the left with its control at the right.
+struct Card<'a> {
+    b: &'a Builder,
+    row_h: i32,
+    lines: Vec<Line>,
+}
+
+impl Card<'_> {
+    /// Adds a row; returns the place for its control, `width` wide: its left and its middle.
+    fn row(&mut self, title: &'static str, note: &str, width: i32) -> (i32, i32, i32) {
+        let left = MARGIN + INNER - PAD - width;
+        let middle = CARD_Y + self.lines.len() as i32 * self.row_h + self.row_h / 2;
+        self.lines.push(Line {
+            title,
+            note: note.into(),
+            right: left - PAD,
+            folder: false,
+        });
+        (left, middle, width)
+    }
+
+    fn switch(&mut self, title: &'static str, note: &str, id: i32, on: bool) -> HWND {
+        let place = self.row(title, note, SWITCH_W);
+        let switch = self.b.toggle(place, id);
+        // Not drawn, but read out by screen readers.
+        ui::set_text(switch, title);
+        look::set_on(switch, on);
+        switch
+    }
+
+    fn choice<T: Copy + PartialEq>(
+        &mut self,
+        (title, note): (&'static str, &str),
+        choices: &Choices<T>,
+        value: T,
+    ) -> HWND {
+        let place = self.row(title, note, CONTROL_W);
+        let combo = self.b.combo(place, ID_CHOICE);
+        choices.show(combo, value);
+        combo
+    }
+
+    /// Everything setup asks.
+    fn ask(&mut self, s: &Settings, screen: (u32, u32), starts: bool) -> Asked {
+        let (left, middle, width) = self.row("Save clips in", "", BUTTON_W);
+        if let Some(line) = self.lines.last_mut() {
+            line.folder = true;
+        }
+        let place = (left, middle - BUTTON_H / 2, width, BUTTON_H);
+        let change_folder = self
+            .b
+            .owner(Kind::Standard, "Change…", place, ID_FOLDER, None);
+        let smoother = "60 is smoother. 30 makes smaller files.";
+        let voice = "Adds your voice to clips.";
+        let ready = "Ready in the tray each time you sign in.";
+        Asked {
+            screen,
+            change_folder,
+            resolution: self.choice(("Resolution", ""), &RESOLUTION, s.max_height),
+            frame_rate: self.choice(("Frame rate", smoother), &FRAME_RATE, s.fps),
+            quality: self.choice(("Quality", ""), &QUALITY, s.quality),
+            microphone: self.switch("Microphone", voice, ID_MICROPHONE, s.mic),
+            start_with_windows: self.switch("Start with Windows", ready, ID_SWITCH, starts),
+        }
+    }
+}
+
+fn fill(hwnd: HWND, job: Job, dpi: u32, row_h: i32, screens: &[Screen]) -> Sheet {
     let places = Places::of_this_person();
-    let clips = clips_folder();
-    let says = Says::new(job, places.installed(), &clips);
+    let updating = places.installed();
+    let settings = Settings::load(&super::settings_path());
     let fonts = Fonts::new(dpi);
     let b = Builder {
         parent: hwnd,
         dpi,
         font: fonts.body,
     };
-    let switch = (job == Job::Install).then(|| {
-        let middle = CARD.1 + CARD.3 / 2;
-        let left = CARD.0 + CARD.2 - 16 - SWITCH_W;
-        let switch = b.toggle((left, middle, SWITCH_W), ID_SWITCH);
-        // Not drawn, but read out by screen readers.
-        ui::set_text(switch, "Start with Windows");
-        look::set_on(switch, switch_begins_on(&places));
-        switch
+    let mut card = Card {
+        b: &b,
+        row_h,
+        lines: Vec::new(),
+    };
+    let asked = (job == Job::Install).then(|| {
+        let screen = screen_size(screens, &settings);
+        card.ask(&settings, screen, switch_begins_on(&places))
     });
-    let y = button_y(job);
+    let lines = card.lines;
+    let says = Says::new(
+        job,
+        updating,
+        &clips_folder(&settings),
+        settings.keep_minutes,
+    );
+    let y = button_y(lines.len() as i32, row_h);
     let right = WIDTH - MARGIN - BUTTON_W;
     let button = |kind, text, x, id| {
         let hwnd = b.owner(kind, text, (x, y, BUTTON_W, BUTTON_H), id, None);
@@ -318,7 +474,7 @@ fn fill(hwnd: HWND, job: Job, dpi: u32) -> Sheet {
     };
     let main = button(Kind::Primary, says.action, right - BUTTON_W - 8, IDOK.0);
     let cancel = button(Kind::Standard, "Cancel", right, IDCANCEL.0);
-    Sheet {
+    let mut sheet = Sheet {
         hwnd,
         job,
         stage: Stage::Asking,
@@ -326,21 +482,107 @@ fn fill(hwnd: HWND, job: Job, dpi: u32) -> Sheet {
         dpi,
         fonts,
         icon: tray::icon(Light::Recording, scale(ICON, dpi)),
-        switch,
+        lines,
+        row_h,
+        asked,
         main,
         cancel,
-        clips,
-        place: format!("Goes in {}", places.folder().display()),
+        settings,
+        place: format!("The app goes in {}", places.folder().display()),
         result: None,
         off_screen: false,
         pictures: None,
+    };
+    sheet.write_notes();
+    sheet
+}
+
+fn clips_folder(s: &Settings) -> PathBuf {
+    s.clips_folder
+        .clone()
+        .unwrap_or_else(system::default_clips_folder)
+}
+
+// ---- What was chosen ----
+
+impl Sheet {
+    /// What is chosen in the window; none if it did not ask.
+    fn answers(&self) -> Option<Answers> {
+        let asked = self.asked.as_ref()?;
+        Some(Answers {
+            max_height: RESOLUTION.read(asked.resolution),
+            fps: FRAME_RATE.read(asked.frame_rate),
+            quality: QUALITY.read(asked.quality),
+            mic: look::is_on(asked.microphone),
+            clips_folder: self.settings.clips_folder.clone(),
+        })
+    }
+
+    /// The notes that follow from the choices.
+    fn write_notes(&mut self) {
+        let (Some(answers), Some(asked)) = (self.answers(), &self.asked) else {
+            return;
+        };
+        let s = answers.put_in(self.settings.clone());
+        let notes = [
+            (FOLDER_ROW, clips_folder(&s).display().to_string()),
+            (RESOLUTION_ROW, resolution_note(asked.screen, &s)),
+            (QUALITY_ROW, size_note(asked.screen, &s)),
+        ];
+        for (row, note) in notes {
+            if let Some(line) = self.lines.get_mut(row) {
+                line.note = note;
+            }
+        }
     }
 }
 
-fn clips_folder() -> PathBuf {
-    Settings::load(&super::settings_path())
-        .clips_folder
-        .unwrap_or_else(system::default_clips_folder)
+impl Sheet {
+    fn controls(&self) -> Vec<HWND> {
+        let asked = self.asked.iter().flat_map(|a| {
+            [
+                a.change_folder,
+                a.resolution,
+                a.frame_rate,
+                a.quality,
+                a.microphone,
+                a.start_with_windows,
+            ]
+        });
+        asked.chain([self.main, self.cancel]).collect()
+    }
+}
+
+/// What the choices mean for the size of a clip, to the nearest 10 MB.
+fn size_note(screen: (u32, u32), s: &Settings) -> String {
+    let bits = u64::from(s.bitrate(output_size(screen, s.max_height)));
+    let megabytes = (bits / 8 * u64::from(s.replay_seconds())) as f64 / (1024.0 * 1024.0);
+    let rounded = (megabytes / 10.0).round().max(1.0) * 10.0;
+    format!(
+        "A {}-minute clip is up to about {rounded:.0} MB.",
+        s.keep_minutes
+    )
+}
+
+/// Something was chosen: the notes follow.
+fn choice_made(hwnd: HWND) {
+    with(Sheet::write_notes);
+    let _ = unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) };
+}
+
+fn pick_folder(hwnd: HWND) {
+    let Some(now) = with(|s| clips_folder(&s.settings)) else {
+        return;
+    };
+    // The folder itself is made when installing; the picker starts in the nearest that exists.
+    let start = now.ancestors().find(|p| p.is_dir()).unwrap_or(&now);
+    let Some(picked) = system::pick_folder(hwnd, start) else {
+        return;
+    };
+    with(|s| {
+        s.settings.clips_folder = (picked != system::default_clips_folder()).then_some(picked);
+    });
+    choice_made(hwnd);
 }
 
 // ---- Drawing it ----
@@ -356,15 +598,26 @@ impl Sheet {
         }
     }
 
+    fn area(&self, rect: Rect) -> Area {
+        let r = self.rect(rect);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        Area::new(r.left as f32, r.top as f32, w as f32, h as f32)
+    }
+
     fn shapes(&self, c: &mut Canvas) {
         let t = theme::current();
         c.fill(t.page);
-        if self.switch.is_some() {
-            let r = self.rect(CARD);
-            let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
-            let area = Area::new(r.left as f32, r.top as f32, w, h);
-            let radius = 6.0 * self.dpi as f32 / 96.0;
-            c.framed(area, radius, t.card, t.card_border);
+        let rows = self.lines.len() as i32;
+        if rows == 0 {
+            return;
+        }
+        let card = self.area((MARGIN, CARD_Y, INNER, rows * self.row_h));
+        let radius = 6.0 * self.dpi as f32 / 96.0;
+        c.framed(card, radius, t.card, t.card_border);
+        for row in 1..rows {
+            let y = CARD_Y + row * self.row_h;
+            let line = self.area((MARGIN + 1, y, INNER - 2, 1));
+            c.rounded(Area { h: 1.0, ..line }, 0.0, t.divider);
         }
     }
 
@@ -383,18 +636,22 @@ impl Sheet {
         let subtitle = "Instant replay for your desktop and games";
         draw(f.body, t.text_soft, SUBTITLE, subtitle, look::LEFT);
         draw(f.body, t.text, WORDS, &self.says.words, look::WRAP);
-        if self.switch.is_some() {
-            let (x, y, w, _) = CARD;
-            let width = w - 48 - SWITCH_W;
-            let title = (x + 16, y + 11, width, 20);
-            draw(f.body, t.text, title, "Start with Windows", look::LEFT);
-            let note = "Ready in the tray each time you sign in.";
-            let place = (x + 16, y + 32, width, 20);
-            draw(f.small, t.text_soft, place, note, look::LEFT);
-            draw(f.small, t.text_soft, PLACE, &self.place, look::PATH);
+        for (row, line) in self.lines.iter().enumerate() {
+            let top = CARD_Y + row as i32 * self.row_h + (self.row_h - 40) / 2;
+            let (x, width) = (MARGIN + PAD, line.right - MARGIN - PAD);
+            draw(f.body, t.text, (x, top, width, 20), line.title, look::LEFT);
+            let format = if line.folder { look::PATH } else { look::LEFT };
+            let place = (x, top + 20, width, 20);
+            draw(f.small, t.text_soft, place, &line.note, format);
+        }
+        let rows = self.lines.len() as i32;
+        if rows > 0 {
+            let y = CARD_Y + rows * self.row_h + PLACE_GAP;
+            let place = (MARGIN, y, INNER, 20);
+            draw(f.small, t.text_soft, place, &self.place, look::PATH);
         }
         if self.stage == Stage::Working {
-            let line = (MARGIN, button_y(self.job), INNER / 2, BUTTON_H);
+            let line = (MARGIN, button_y(rows, self.row_h), INNER / 2, BUTTON_H);
             draw(f.body, t.text_soft, line, self.says.working, look::LEFT);
         }
     }
@@ -414,11 +671,12 @@ fn paint(hwnd: HWND) {
 fn set_stage(stage: Stage) {
     let Some((hwnd, main, controls)) = with(|s| {
         s.stage = stage;
-        (s.hwnd, s.main, [Some(s.main), Some(s.cancel), s.switch])
+        (s.hwnd, s.main, s.controls())
     }) else {
         return;
     };
-    for control in controls.into_iter().flatten() {
+    combo::close();
+    for control in controls {
         ui::enable(control, stage != Stage::Working);
     }
     unsafe {
@@ -445,7 +703,9 @@ fn start_work() {
     with(|sheet| {
         let (sender, receiver) = channel();
         sheet.result = Some(receiver);
-        let start_with_windows = sheet.switch.is_some_and(look::is_on);
+        let asked = sheet.asked.as_ref();
+        let start_with_windows = asked.is_some_and(|a| look::is_on(a.start_with_windows));
+        let answers = sheet.answers();
         let (job, window) = (sheet.job, sheet.hwnd.0 as isize);
         std::thread::spawn(move || {
             super::use_window_com();
@@ -453,7 +713,7 @@ fn start_work() {
             let done = if job == Job::Remove {
                 install::remove(&places)
             } else {
-                install::install(&places, start_with_windows)
+                install::install(&places, start_with_windows, answers.as_ref())
             };
             let _ = sender.send(done);
             let window = Some(HWND(window as *mut _));
@@ -491,7 +751,7 @@ fn work_done(hwnd: HWND) {
 
 fn show_removed() {
     let buttons = with(|s| {
-        s.says = Says::removed(&s.clips);
+        s.says = Says::removed(&clips_folder(&s.settings));
         (s.main, s.cancel, s.says.action)
     });
     if let Some((main, cancel, action)) = buttons {
@@ -532,16 +792,17 @@ fn message_loop(hwnd: HWND) {
     }
 }
 
-fn on_command(hwnd: HWND, id: i32, control: HWND) {
+fn on_click(hwnd: HWND, id: i32, control: HWND) {
     let cancel = with(|s| s.cancel).unwrap_or_default();
     // Enter arrives as the main button wherever the focus is.
     let on_cancel = !cancel.is_invalid() && unsafe { GetFocus() } == cancel;
-    if id == ID_SWITCH {
-        look::flip(control);
-    } else if id == IDCANCEL.0 || on_cancel {
-        try_to_close(hwnd);
-    } else if id == IDOK.0 {
-        act();
+    match id {
+        ID_SWITCH | ID_MICROPHONE => look::flip(control),
+        ID_CHOICE => combo::toggle(control),
+        ID_FOLDER => pick_folder(hwnd),
+        _ if id == IDCANCEL.0 || on_cancel => try_to_close(hwnd),
+        _ if id == IDOK.0 => act(),
+        _ => {}
     }
 }
 
@@ -571,8 +832,10 @@ unsafe extern "system" fn window_proc(
         }
         WM_COMMAND => {
             let (id, code) = ((wparam.0 & 0xFFFF) as i32, (wparam.0 >> 16) as u32);
-            if code == BN_CLICKED {
-                on_command(hwnd, id, HWND(lparam.0 as *mut _));
+            match code {
+                BN_CLICKED => on_click(hwnd, id, HWND(lparam.0 as *mut _)),
+                ui::CHANGED => choice_made(hwnd),
+                _ => {}
             }
         }
         WM_DONE => work_done(hwnd),
@@ -582,6 +845,7 @@ unsafe extern "system" fn window_proc(
             let all = RDW_INVALIDATE | RDW_ALLCHILDREN;
             let _ = unsafe { RedrawWindow(Some(hwnd), None, None, all) };
         }
+        WM_ACTIVATE if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE => combo::close(),
         WM_CLOSE => try_to_close(hwnd),
         WM_DESTROY => unsafe { PostQuitMessage(0) },
         _ => return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
@@ -596,7 +860,7 @@ mod tests {
     #[test]
     fn removing_says_where_the_clips_stay() {
         let clips = Path::new(r"F:\Clips");
-        for says in [Says::new(Job::Remove, true, clips), Says::removed(clips)] {
+        for says in [Says::new(Job::Remove, true, clips, 2), Says::removed(clips)] {
             assert!(says.words.contains(r"F:\Clips"), "{}", says.words);
         }
     }
@@ -604,7 +868,63 @@ mod tests {
     #[test]
     fn a_second_setup_is_an_update() {
         let clips = Path::new("");
-        assert_eq!(Says::new(Job::Install, false, clips).action, "Install");
-        assert_eq!(Says::new(Job::Install, true, clips).action, "Update");
+        assert_eq!(Says::new(Job::Install, false, clips, 2).action, "Install");
+        assert_eq!(Says::new(Job::Install, true, clips, 2).action, "Update");
+    }
+
+    #[test]
+    fn the_window_has_room_for_every_row_and_each_note_is_in_its_own() {
+        // With no window to be in, no control is made, but the rows are the same.
+        let b = Builder {
+            parent: HWND::default(),
+            dpi: 96,
+            font: Default::default(),
+        };
+        let mut card = Card {
+            b: &b,
+            row_h: ROW_H,
+            lines: Vec::new(),
+        };
+        card.ask(&Settings::default(), (1920, 1080), true);
+        assert_eq!(card.lines.len() as i32, ROWS);
+        let title = |row: usize| card.lines[row].title;
+        assert_eq!(title(FOLDER_ROW), "Save clips in");
+        assert_eq!(title(RESOLUTION_ROW), "Resolution");
+        assert_eq!(title(QUALITY_ROW), "Quality");
+    }
+
+    #[test]
+    fn setup_names_the_length_that_is_kept() {
+        let words = |m| Says::new(Job::Install, false, Path::new(""), m).words;
+        assert!(words(2).contains("the last 2 minutes."));
+        assert!(words(1).contains("the last minute."));
+    }
+
+    #[test]
+    fn the_buttons_stay_in_view_on_small_screens() {
+        // 1080p at 125% and 175%, and 1366×768 at 100% and 125%, less the taskbar.
+        for free in [825, 589, 720, 576] {
+            let row_h = row_height(ROWS, free);
+            let height = button_y(ROWS, row_h) + BUTTON_H + BOTTOM;
+            assert!(
+                height + TITLE_BAR <= free + BUTTON_GAP,
+                "{height} of {free}"
+            );
+        }
+        assert_eq!(row_height(ROWS, 825), ROW_H);
+    }
+
+    #[test]
+    fn a_better_picture_makes_a_bigger_clip() {
+        let best = Settings::default();
+        let note = size_note((1920, 1080), &best);
+        assert_eq!(note, "A 2-minute clip is up to about 290 MB.");
+        let small = Settings {
+            max_height: 720,
+            fps: 30,
+            ..best
+        };
+        let note = size_note((1920, 1080), &small);
+        assert_eq!(note, "A 2-minute clip is up to about 90 MB.");
     }
 }

@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use deskreplay::settings::Settings;
+use deskreplay::setup::Answers;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
 use windows::Win32::System::Threading::{
@@ -72,11 +74,27 @@ impl Places {
     }
 }
 
-/// Installs or updates the app from this program file. If that fails, a copy that was running
-/// is started again, so recording does not stop because of it.
-pub fn install(places: &Places, start_with_windows: bool) -> Result<(), String> {
+/// Installs or updates the app from this program file, with the person's answers, if setup
+/// asked. If that fails, a copy that was running is started again, so recording does not
+/// stop because of it.
+pub fn install(
+    places: &Places,
+    start_with_windows: bool,
+    answers: Option<&Answers>,
+) -> Result<(), String> {
+    let saved = super::settings_path();
+    let in_use = places
+        .installed()
+        .then(|| Settings::load(&saved).clips_folder)
+        .flatten();
+    if let Some(folder) = answers.and_then(|a| new_folder(a, in_use.as_deref())) {
+        try_folder(folder).map_err(|e| {
+            let folder = folder.display();
+            format!("Clips cannot be saved in {folder}. Choose another folder. ({e})")
+        })?;
+    }
     let closed = close_running(places)?;
-    let result = put_in_place(places, start_with_windows);
+    let result = put_in_place(places, start_with_windows, answers);
     if result.is_err()
         && let Some(program) = closed
         && let Err(e) = launch(&program, true)
@@ -86,11 +104,19 @@ pub fn install(places: &Places, start_with_windows: bool) -> Result<(), String> 
     result
 }
 
-fn put_in_place(places: &Places, start_with_windows: bool) -> Result<(), String> {
+fn put_in_place(
+    places: &Places,
+    start_with_windows: bool,
+    answers: Option<&Answers>,
+) -> Result<(), String> {
     let this = this_program()?;
     if !same_file(&this, &places.program) {
         copy_program(&this, &places.program)
             .map_err(|e| format!("The app could not be copied into place: {e}"))?;
+    }
+    if let Some(answers) = answers {
+        save_answers(answers, &super::settings_path())
+            .map_err(|e| format!("Your choices could not be saved: {e}"))?;
     }
     make_shortcut(places).map_err(|e| format!("The Start menu entry failed: {}", e.message()))?;
     list_in_settings(places).map_err(|e| format!("Windows' list of apps refused it: {e}"))?;
@@ -207,6 +233,27 @@ fn copy_program(from: &Path, to: &Path) -> io::Result<()> {
     result
 }
 
+/// The folder for clips, if it is not the one in use. That one may be on a drive that is
+/// unplugged just now, which is no reason to refuse an update.
+fn new_folder<'a>(answers: &'a Answers, in_use: Option<&Path>) -> Option<&'a Path> {
+    let folder = answers.clips_folder.as_deref()?;
+    (in_use != Some(folder)).then_some(folder)
+}
+
+/// Saves the answers with the other settings as they are now. The app must have ended, so it
+/// does not change them in between.
+fn save_answers(answers: &Answers, saved: &Path) -> io::Result<()> {
+    answers.put_in(Settings::load(saved)).save(saved)
+}
+
+/// Whether clips can be saved in `folder`: makes it if need be, and writes a small file.
+fn try_folder(folder: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let file = folder.join(format!("deskreplay-{}.tmp", std::process::id()));
+    std::fs::write(&file, "x")?;
+    std::fs::remove_file(&file)
+}
+
 fn copy_contents(from: &Path, to: &Path) -> io::Result<()> {
     let data = std::fs::read(from)?;
     let mut file = File::create(to)?;
@@ -289,6 +336,8 @@ fn list_in_settings(places: &Places) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use deskreplay::settings::Quality;
+
     use super::*;
 
     /// A folder of a test's own, deleted with it.
@@ -312,6 +361,63 @@ mod tests {
     fn places(folder: &Folder) -> Places {
         let at = |name: &str| folder.0.join(name);
         Places::under(&at("Programs"), &at("Start"), &at("Temp"))
+    }
+
+    #[test]
+    fn a_folder_for_clips_is_made_and_left_clean() {
+        let folder = Folder::new("clips");
+        let clips = folder.0.join("My games").join("Clips");
+        try_folder(&clips).unwrap();
+        assert_eq!(std::fs::read_dir(&clips).unwrap().count(), 0);
+        // A file is in the way, so there can be no folder.
+        let file = folder.0.join("file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(try_folder(&file.join("Clips")).is_err());
+    }
+
+    fn answers(clips_folder: Option<&Path>) -> Answers {
+        Answers {
+            max_height: 720,
+            fps: 30,
+            quality: Quality::Medium,
+            mic: true,
+            clips_folder: clips_folder.map(Path::to_path_buf),
+        }
+    }
+
+    #[test]
+    fn what_the_app_changed_while_setup_was_open_is_kept() {
+        let folder = Folder::new("answers");
+        let saved = folder.0.join("settings.json");
+        let changed_meanwhile = Settings {
+            keep_minutes: 5,
+            mic_volume: 150,
+            show_cursor: false,
+            ..Settings::default()
+        };
+        changed_meanwhile.save(&saved).unwrap();
+
+        save_answers(&answers(None), &saved).unwrap();
+
+        let expected = Settings {
+            max_height: 720,
+            fps: 30,
+            quality: Quality::Medium,
+            mic: true,
+            ..changed_meanwhile
+        };
+        assert_eq!(Settings::load(&saved), expected);
+    }
+
+    #[test]
+    fn only_a_new_folder_for_clips_is_tried() {
+        let (unplugged, other) = (Path::new(r"Q:\Clips"), Path::new(r"C:\Other"));
+        let in_use = Some(unplugged);
+        assert_eq!(new_folder(&answers(Some(unplugged)), in_use), None);
+        assert_eq!(new_folder(&answers(Some(other)), in_use), Some(other));
+        assert_eq!(new_folder(&answers(None), in_use), None);
+        // A new install has no folder in use yet.
+        assert_eq!(new_folder(&answers(Some(other)), None), Some(other));
     }
 
     #[test]
