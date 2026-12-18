@@ -9,36 +9,54 @@ use std::time::SystemTime;
 pub struct ClipFile {
     pub path: PathBuf,
     pub name: String,
+    /// The folder inside the clips folder it is in, such as a game's; `None` at the top.
+    pub folder: Option<String>,
     pub bytes: u64,
     pub modified: SystemTime,
     /// `None` if the file is not a readable MP4.
     pub seconds: Option<f64>,
 }
 
-/// The MP4 clips in `folder`, newest first. A missing folder has no clips.
+/// The MP4 clips in `folder` and in the folders directly inside it (one per game), newest
+/// first. A missing folder has no clips.
 pub fn list(folder: &Path) -> io::Result<Vec<ClipFile>> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
+    let entries: Vec<PathBuf> = match std::fs::read_dir(folder) {
+        Ok(entries) => entries.filter_map(Result::ok).map(|e| e.path()).collect(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
+    let inside = entries.iter().filter(|p| p.is_dir()).flat_map(|dir| {
+        let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(move |e| (e.path(), name.clone()))
+    });
     let mut clips: Vec<ClipFile> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
-        .filter_map(|path| {
-            let meta = std::fs::metadata(&path).ok()?;
-            Some(ClipFile {
-                name: path.file_stem()?.to_string_lossy().into_owned(),
-                bytes: meta.len(),
-                modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                seconds: duration(&path).ok(),
-                path,
-            })
-        })
+        .iter()
+        .map(|p| (p.clone(), None))
+        .chain(inside)
+        .filter(|(p, _)| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")))
+        .filter_map(|(path, folder)| clip_file(path, folder))
         .collect();
     clips.sort_by_key(|c| std::cmp::Reverse(c.modified));
     Ok(clips)
+}
+
+fn clip_file(path: PathBuf, folder: Option<String>) -> Option<ClipFile> {
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(ClipFile {
+        name: path.file_stem()?.to_string_lossy().into_owned(),
+        folder,
+        bytes: meta.len(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        seconds: duration(&path).ok(),
+        path,
+    })
 }
 
 fn read_u32(file: &mut File) -> io::Result<u32> {
@@ -109,21 +127,53 @@ pub struct LocalTime {
 }
 
 const LONGEST_APP_NAME: usize = 40;
+/// Where clips go when no game was in front, and the name of clips with no program named.
+pub const DESKTOP: &str = "Desktop";
+/// Names Windows keeps for devices. No file or folder name may be one of them, alone or
+/// before a dot.
+const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 
-/// "Valorant 2026-12-18 03-05-11.mp4"; "Desktop …" when no program is named.
-pub fn clip_name(app: Option<&str>, t: LocalTime) -> String {
-    let app: String = app
-        .unwrap_or_default()
+/// Whether `base`, the part of a name before its first dot, names a device.
+fn is_device(base: &str) -> bool {
+    let upper = base.trim_end().to_uppercase();
+    let chars: Vec<char> = upper.chars().collect();
+    let numbered = chars.len() == 4
+        && (upper.starts_with("COM") || upper.starts_with("LPT"))
+        && (chars[3].is_ascii_digit() || "¹²³".contains(chars[3]));
+    numbered || DEVICES.contains(&upper.as_str())
+}
+
+/// A program's name made fit for a file name, or `None` if nothing usable is left.
+fn usable_name(app: Option<&str>) -> Option<String> {
+    let app: String = app?
         .chars()
         .filter(|c| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c))
         .take(LONGEST_APP_NAME)
         .collect();
-    let app = app.trim().trim_end_matches('.');
-    let app = if app.is_empty() { "Desktop" } else { app };
+    let app = app.trim().trim_end_matches(['.', ' ']);
+    if app.is_empty() {
+        return None;
+    }
+    let base_end = app.find('.').unwrap_or(app.len());
+    if !is_device(&app[..base_end]) {
+        return Some(app.to_string());
+    }
+    let (base, rest) = app.split_at(base_end);
+    Some(format!("{} (app){rest}", base.trim_end()))
+}
+
+/// "Valorant 2026-12-18 03-05-11.mp4"; "Desktop …" when no program is named.
+pub fn clip_name(app: Option<&str>, t: LocalTime) -> String {
+    let app = usable_name(app).unwrap_or_else(|| DESKTOP.to_string());
     format!(
         "{app} {:04}-{:02}-{:02} {:02}-{:02}-{:02}.mp4",
         t.year, t.month, t.day, t.hour, t.minute, t.second
     )
+}
+
+/// The folder for a game's clips, named after it; "Desktop" for clips of anything else.
+pub fn folder_name(game: Option<&str>) -> String {
+    usable_name(game).unwrap_or_else(|| DESKTOP.to_string())
 }
 
 /// `folder/name`, or `folder/name (2)` and so on if that is taken.
@@ -253,6 +303,47 @@ mod tests {
                 .seconds
                 .is_none()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_game_gets_a_folder_and_everything_else_goes_to_desktop() {
+        assert_eq!(folder_name(Some("VALORANT")), "VALORANT");
+        assert_eq!(folder_name(None), "Desktop");
+        assert_eq!(folder_name(Some("Bad:Name?. ")), "BadName");
+        assert_eq!(folder_name(Some(" ?? ")), "Desktop");
+        // Names Windows keeps for devices cannot start a folder or file name.
+        assert_eq!(folder_name(Some("con")), "con (app)");
+        assert_eq!(folder_name(Some("LPT1")), "LPT1 (app)");
+        assert_eq!(folder_name(Some("Aux.Client")), "Aux (app).Client");
+        assert_eq!(folder_name(Some("CONIN$")), "CONIN$ (app)");
+        assert_eq!(folder_name(Some("com¹")), "com¹ (app)");
+        assert_eq!(folder_name(Some("Console")), "Console");
+        assert_eq!(folder_name(Some("COM10")), "COM10");
+    }
+
+    #[test]
+    fn a_clip_named_after_a_program_with_a_device_name_can_still_be_saved() {
+        assert_eq!(
+            clip_name(Some("nul.exe helper"), NIGHT),
+            "nul (app).exe helper 2026-12-18 03-05-09.mp4"
+        );
+    }
+
+    #[test]
+    fn clips_in_folders_inside_are_listed_with_their_folder() {
+        let dir = temp("folders");
+        std::fs::create_dir_all(dir.join("VALORANT").join("deeper")).unwrap();
+        std::fs::write(dir.join("old.mp4"), b"").unwrap();
+        std::fs::write(dir.join("VALORANT").join("ace.mp4"), b"").unwrap();
+        std::fs::write(dir.join("VALORANT").join("deeper").join("no.mp4"), b"").unwrap();
+        let clips = list(&dir).unwrap();
+        let mut found: Vec<(&str, Option<&str>)> = clips
+            .iter()
+            .map(|c| (c.name.as_str(), c.folder.as_deref()))
+            .collect();
+        found.sort();
+        assert_eq!(found, [("ace", Some("VALORANT")), ("old", None)]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

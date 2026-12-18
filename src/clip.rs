@@ -4,10 +4,10 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::buffer::{Outline, SegmentReader};
+use crate::buffer::{Format, Outline, SegmentReader};
 use crate::h264;
 use crate::mp4::Mp4Writer;
-use crate::packet::{Kind, TICKS_PER_SECOND};
+use crate::packet::{Kind, Packet, TICKS_PER_SECOND};
 
 /// Pictures take longer to encode than sound, so sound can sit in the file before the one
 /// with its picture.
@@ -50,22 +50,22 @@ pub struct Saved {
 /// Saves the last `ticks` of one stretch of recording as `out`. The clip starts at a
 /// keyframe, so it can be up to a second longer.
 pub fn save_last(files: &[PathBuf], ticks: i64, out: &Path) -> Result<Saved, SaveError> {
+    save_joined(&[files.to_vec()], ticks, out)
+}
+
+/// Like [`save_last`], over stretches recorded one after another, oldest first, such as
+/// before and after recording moved to the other graphics chip. Each stretch is used until
+/// the first keyframe of the next one. A stretch with another picture size than the newest
+/// is left out, with everything before it.
+pub fn save_joined(stretches: &[Vec<PathBuf>], ticks: i64, out: &Path) -> Result<Saved, SaveError> {
     if out.exists() {
         return Err(SaveError::Exists(out.into()));
     }
-    // Opened first: an open file stays readable even if the recorder deletes it.
-    let mut readers: Vec<SegmentReader> = files
-        .iter()
-        .filter_map(|f| SegmentReader::open(f).ok())
-        .collect();
-    let outlines = readers
-        .iter_mut()
-        .map(SegmentReader::outline)
-        .collect::<io::Result<Vec<_>>>()?;
-    let cut = choose(&outlines, ticks).ok_or(SaveError::Empty)?;
+    let parts = open_parts(stretches)?;
+    let cut = choose(&parts, ticks).ok_or(SaveError::Empty)?;
 
     let part = out.with_extension("part");
-    let result = export(readers, &outlines, cut, &part);
+    let result = export(parts, cut, &part);
     if let Err(e) = result.and_then(|()| Ok(std::fs::rename(&part, out)?)) {
         let _ = std::fs::remove_file(&part);
         return Err(e);
@@ -73,9 +73,83 @@ pub fn save_last(files: &[PathBuf], ticks: i64, out: &Path) -> Result<Saved, Sav
     Ok(cut)
 }
 
-fn choose(outlines: &[Outline], ticks: i64) -> Option<Saved> {
-    let end = outlines.iter().filter_map(|o| o.end).max()?;
-    let keys = || outlines.iter().flat_map(|o| o.keyframes.iter().copied());
+/// One stretch of recording, opened.
+struct Part {
+    readers: Vec<SegmentReader>,
+    outlines: Vec<Outline>,
+    /// Its first keyframe: what came before belongs to the stretch before.
+    from: i64,
+    /// The next stretch's first keyframe: what comes after belongs to that one.
+    until: i64,
+}
+
+impl Part {
+    fn holds(&self, time: i64) -> bool {
+        (self.from..self.until).contains(&time)
+    }
+}
+
+fn open_parts(stretches: &[Vec<PathBuf>]) -> io::Result<Vec<Part>> {
+    let mut found: Vec<(Format, Part)> = Vec::new();
+    for files in stretches {
+        // Opened first: an open file stays readable even if the recorder deletes it.
+        let mut readers: Vec<SegmentReader> = files
+            .iter()
+            .filter_map(|f| SegmentReader::open(f).ok())
+            .collect();
+        let outlines = readers
+            .iter_mut()
+            .map(SegmentReader::outline)
+            .collect::<io::Result<Vec<_>>>()?;
+        let first_key = outlines.iter().flat_map(|o| o.keyframes.iter()).min();
+        let (Some(&from), Some(reader)) = (first_key, readers.first()) else {
+            continue;
+        };
+        let format = reader.format();
+        let part = Part {
+            readers,
+            outlines,
+            from,
+            until: i64::MAX,
+        };
+        found.push((format, part));
+    }
+    let newest = found.last().map(|(format, _)| *format);
+    let other_size = found
+        .iter()
+        .rposition(|(format, _)| Some(*format) != newest);
+    let mut parts: Vec<Part> = found
+        .into_iter()
+        .skip(other_size.map_or(0, |i| i + 1))
+        .map(|(_, part)| part)
+        .collect();
+    for i in 1..parts.len() {
+        parts[i - 1].until = parts[i].from;
+    }
+    if let Some(first) = parts.first_mut() {
+        // Sound stored just before the first keyframe still belongs to the clip.
+        first.from = i64::MIN;
+    }
+    Ok(parts)
+}
+
+fn choose(parts: &[Part], ticks: i64) -> Option<Saved> {
+    let end = parts
+        .iter()
+        .flat_map(|p| {
+            p.outlines
+                .iter()
+                .filter_map(|o| o.end.map(|e| e.min(p.until)))
+        })
+        .max()?;
+    let keys = || {
+        parts.iter().flat_map(|p| {
+            p.outlines
+                .iter()
+                .flat_map(|o| o.keyframes.iter().copied())
+                .filter(|k| p.holds(*k))
+        })
+    };
     let start = keys()
         .filter(|k| *k <= end - ticks)
         .max()
@@ -83,47 +157,93 @@ fn choose(outlines: &[Outline], ticks: i64) -> Option<Saved> {
     Some(Saved { start, end })
 }
 
-fn export(
-    readers: Vec<SegmentReader>,
-    outlines: &[Outline],
-    cut: Saved,
-    path: &Path,
-) -> Result<(), SaveError> {
-    let mut writer: Option<Mp4Writer> = None;
-    // Sound that overlaps the first picture but was stored just before it.
-    let mut waiting: Vec<(i64, Vec<u8>)> = Vec::new();
-    let mut picture = Vec::new();
-    for (reader, outline) in readers.into_iter().zip(outlines) {
-        if outline.end.is_none_or(|end| end <= cut.start - SOUND_LEAD) {
-            continue;
-        }
-        let format = reader.format();
-        for packet in reader {
-            if packet.end() <= cut.start || packet.time >= cut.end {
+fn export(parts: Vec<Part>, cut: Saved, path: &Path) -> Result<(), SaveError> {
+    // Each chip's encoder chooses its own settings, so a clip that spans two keeps them in
+    // every keyframe.
+    let joined = parts.iter().filter(|p| p.until > cut.start).count() > 1;
+    let mut clip = ClipWriter::new(path, joined);
+    for part in parts {
+        for (reader, outline) in part.readers.into_iter().zip(&part.outlines) {
+            if outline.end.is_none_or(|end| end <= cut.start - SOUND_LEAD) {
                 continue;
             }
-            match (packet.kind, &mut writer) {
-                (Kind::Video, None) => {
-                    if packet.time < cut.start {
-                        continue;
-                    }
-                    let parameters = h264::parameters(&packet.data).ok_or(SaveError::Empty)?;
-                    let mut new = Mp4Writer::create(path, format, parameters, packet.time)?;
-                    h264::for_mp4(&packet.data, &mut picture);
-                    new.video(packet.time, packet.key, &picture)?;
-                    for (time, data) in waiting.drain(..) {
-                        new.audio(time, &data)?;
-                    }
-                    writer = Some(new);
+            let format = reader.format();
+            for packet in reader {
+                if packet.end() <= cut.start || packet.time >= cut.end.min(part.until) {
+                    continue;
                 }
-                (Kind::Video, Some(w)) => {
-                    h264::for_mp4(&packet.data, &mut picture);
-                    w.video(packet.time, packet.key, &picture)?;
+                match packet.kind {
+                    Kind::Video if packet.time >= cut.start && packet.time >= part.from => {
+                        clip.video(&packet, format)?;
+                    }
+                    Kind::Video => {}
+                    Kind::Audio => clip.audio(packet)?,
                 }
-                (Kind::Audio, None) => waiting.push((packet.time, packet.data)),
-                (Kind::Audio, Some(w)) => w.audio(packet.time, &packet.data)?,
             }
         }
     }
-    Ok(writer.ok_or(SaveError::Empty)?.finish(cut.end)?)
+    clip.finish(cut.end)
+}
+
+/// Puts packets into the MP4 in the order they come, from one stretch after another.
+struct ClipWriter<'a> {
+    path: &'a Path,
+    joined: bool,
+    writer: Option<Mp4Writer>,
+    /// Sound that overlaps the first picture but was stored just before it.
+    waiting: Vec<(i64, Vec<u8>)>,
+    picture: Vec<u8>,
+    /// Where the sound so far ends.
+    sound_end: Option<i64>,
+}
+
+impl<'a> ClipWriter<'a> {
+    fn new(path: &'a Path, joined: bool) -> Self {
+        Self {
+            path,
+            joined,
+            writer: None,
+            waiting: Vec::new(),
+            picture: Vec::new(),
+            sound_end: None,
+        }
+    }
+
+    fn video(&mut self, packet: &Packet, format: Format) -> Result<(), SaveError> {
+        h264::for_mp4(&packet.data, self.joined, &mut self.picture);
+        if let Some(writer) = &mut self.writer {
+            return Ok(writer.video(packet.time, packet.key, &self.picture)?);
+        }
+        let parameters = h264::parameters(&packet.data).ok_or(SaveError::Empty)?;
+        let mut writer = Mp4Writer::create(self.path, format, parameters, packet.time)?;
+        writer.video(packet.time, packet.key, &self.picture)?;
+        for (time, data) in self.waiting.drain(..) {
+            writer.audio(time, &data)?;
+        }
+        self.writer = Some(writer);
+        Ok(())
+    }
+
+    fn audio(&mut self, packet: Packet) -> Result<(), SaveError> {
+        // Where two stretches meet, both have sound. Sound packets have a fixed length, so
+        // the closest join is within half a packet of where the sound before ends.
+        if self
+            .sound_end
+            .is_some_and(|end| packet.time < end - packet.duration / 2)
+        {
+            return Ok(());
+        }
+        self.sound_end = Some(packet.end());
+        match &mut self.writer {
+            Some(writer) => Ok(writer.audio(packet.time, &packet.data)?),
+            None => {
+                self.waiting.push((packet.time, packet.data));
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(self, end: i64) -> Result<(), SaveError> {
+        Ok(self.writer.ok_or(SaveError::Empty)?.finish(end)?)
+    }
 }

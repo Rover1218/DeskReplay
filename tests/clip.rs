@@ -110,3 +110,199 @@ fn a_saved_clip_reports_its_length_from_the_header() {
     let expected = (saved.end - saved.start) as f64 / S as f64;
     assert!((seconds - expected).abs() < 0.01, "{seconds} vs {expected}");
 }
+
+mod joined {
+    use super::*;
+    use deskreplay::buffer::{BufferWriter, Format};
+    use deskreplay::clip::save_joined;
+    use deskreplay::packet::{Kind, Packet};
+
+    /// Each chip's encoder gives its stream its own settings.
+    const INTEL_SPS: &[u8] = &[0x67, 0x64, 0x00, 0x28, 0x11];
+    const NVIDIA_SPS: &[u8] = &[0x67, 0x64, 0x00, 0x33, 0x22];
+    const PPS: &[u8] = &[0x68, 0xee, 0x3c, 0x80];
+
+    struct Chip {
+        tag: &'static str,
+        sps: &'static [u8],
+    }
+    const INTEL: Chip = Chip {
+        tag: "int",
+        sps: INTEL_SPS,
+    };
+    const NVIDIA: Chip = Chip {
+        tag: "nvd",
+        sps: NVIDIA_SPS,
+    };
+
+    fn picture(chip: &Chip, n: i64, key: bool) -> Vec<u8> {
+        let mut data = Vec::new();
+        if key {
+            for nal in [chip.sps, PPS] {
+                data.extend_from_slice(&[0, 0, 0, 1]);
+                data.extend_from_slice(nal);
+            }
+        }
+        data.extend_from_slice(&[0, 0, 0, 1, if key { 0x65 } else { 0x41 }]);
+        data.extend_from_slice(format!("{}{n:06}", chip.tag).as_bytes());
+        data
+    }
+
+    /// Records 60 FPS from `start` to `end` seconds on `chip`, a keyframe each second from
+    /// `start`, and sound every 1024 samples from `sound_from`. Picture `n` is at n/60 s.
+    fn record(
+        dir: &std::path::Path,
+        chip: &Chip,
+        format: Format,
+        (start, end): (i64, i64),
+        sound_from: i64,
+    ) -> BufferWriter {
+        let mut w = BufferWriter::create(dir, format, 300 * S).unwrap();
+        let mut sound = 0;
+        for n in start * 60 / S..end * 60 / S {
+            let time = n * S / 60;
+            let key = (time - start) % S == 0;
+            w.push(&Packet {
+                kind: Kind::Video,
+                time,
+                duration: S / 60,
+                key,
+                data: picture(chip, n, key),
+            })
+            .unwrap();
+            while sound_from + sound * AAC <= time {
+                let at = sound_from + sound * AAC;
+                w.push(&Packet {
+                    kind: Kind::Audio,
+                    time: at,
+                    duration: AAC,
+                    key: true,
+                    data: format!("s{}{at:012}", chip.tag).into_bytes(),
+                })
+                .unwrap();
+                sound += 1;
+            }
+        }
+        w.flush().unwrap();
+        w
+    }
+
+    /// Reaches back to the keyframe at 10 s from the end at 40 s.
+    const LAST_29_5: i64 = 59 * S / 2;
+
+    fn count(hay: &[u8], needle: &[u8]) -> usize {
+        hay.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    /// Intel records 0-20 s; NVIDIA starts at 19.5 s and records on to 40 s.
+    fn switched(name: &str, intel: Format) -> (TempDir, BufferWriter, BufferWriter) {
+        let dir = TempDir::new(name);
+        let (a, b) = (dir.0.join("intel"), dir.0.join("nvidia"));
+        let intel = record(&a, &INTEL, intel, (0, 20 * S), 0);
+        // Its sound starts 7 ms off the Intel sound's rhythm.
+        let nvidia = record(
+            &b,
+            &NVIDIA,
+            FORMAT,
+            (39 * S / 2, 40 * S),
+            19 * S + 7 * S / 1000,
+        );
+        (dir, intel, nvidia)
+    }
+
+    #[test]
+    fn a_clip_joins_the_recordings_from_both_chips() {
+        let (dir, intel, nvidia) = switched("join", FORMAT);
+        let out = dir.0.join("clip.mp4");
+        let saved = save_joined(&[intel.files(), nvidia.files()], LAST_29_5, &out).unwrap();
+        // Picture times are rounded down to whole ticks.
+        assert_eq!(saved.start, 10 * S);
+        assert!(40 * S - saved.end <= 1, "{}", saved.end);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(count(&bytes, b"int000600"), 1, "first picture, at 10 s");
+        assert_eq!(
+            count(&bytes, b"int001169"),
+            1,
+            "last Intel picture before the switch"
+        );
+        assert_eq!(count(&bytes, b"int001170"), 0, "NVIDIA has this moment");
+        assert_eq!(count(&bytes, b"nvd001170"), 1, "NVIDIA's first picture");
+        assert_eq!(count(&bytes, b"nvd002399"), 1, "newest picture");
+        assert_eq!(count(&bytes, b"nvd001169"), 0);
+    }
+
+    #[test]
+    fn every_keyframe_of_a_joined_clip_carries_its_chips_settings() {
+        let (dir, intel, nvidia) = switched("settings", FORMAT);
+        let out = dir.0.join("clip.mp4");
+        let saved = save_joined(&[intel.files(), nvidia.files()], LAST_29_5, &out).unwrap();
+        assert_eq!(saved.start, 10 * S);
+        let bytes = std::fs::read(&out).unwrap();
+        // Intel keyframes at 10..=19 s, plus the copy in the header.
+        assert_eq!(count(&bytes, INTEL_SPS), 10 + 1);
+        // NVIDIA keyframes at 19.5..=39.5 s.
+        assert_eq!(count(&bytes, NVIDIA_SPS), 21);
+    }
+
+    #[test]
+    fn a_clip_from_one_chip_only_keeps_its_settings_in_the_header() {
+        let (dir, intel, nvidia) = switched("one", FORMAT);
+        let out = dir.0.join("clip.mp4");
+        let saved = save_joined(&[intel.files(), nvidia.files()], 10 * S, &out).unwrap();
+        assert_eq!(saved.start, 59 * S / 2);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(count(&bytes, NVIDIA_SPS), 1);
+        assert_eq!(count(&bytes, INTEL_SPS), 0);
+    }
+
+    #[test]
+    fn sound_carries_on_across_the_switch_without_a_gap_or_overlap() {
+        let (dir, intel, nvidia) = switched("sound", FORMAT);
+        let out = dir.0.join("clip.mp4");
+        let saved = save_joined(&[intel.files(), nvidia.files()], 30 * S, &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let sounds = count(&bytes, b"sint") + count(&bytes, b"snvd");
+        // One sound packet per 1024 samples from the cut to the end, give or take one.
+        let expected = (saved.end - saved.start) / AAC;
+        assert!(
+            (sounds as i64 - expected).abs() <= 2,
+            "{sounds} vs {expected}"
+        );
+        // The Intel sound runs until the first NVIDIA picture at 19.5 s.
+        let last_intel = (0..)
+            .map(|n| n * AAC)
+            .take_while(|t| *t < 39 * S / 2)
+            .last()
+            .unwrap();
+        assert_eq!(count(&bytes, format!("sint{last_intel:012}").as_bytes()), 1);
+        assert_eq!(
+            count(&bytes, format!("sint{:012}", last_intel + AAC).as_bytes()),
+            0
+        );
+    }
+
+    #[test]
+    fn a_recording_of_another_size_is_left_out() {
+        let small = Format {
+            width: 1280,
+            height: 720,
+            fps: 60,
+        };
+        let (dir, intel, nvidia) = switched("size", small);
+        let out = dir.0.join("clip.mp4");
+        let saved = save_joined(&[intel.files(), nvidia.files()], 30 * S, &out).unwrap();
+        assert_eq!(saved.start, 39 * S / 2);
+        assert_eq!(count(&std::fs::read(&out).unwrap(), b"int0"), 0);
+    }
+
+    #[test]
+    fn a_new_recording_without_a_picture_yet_is_ignored() {
+        let dir = TempDir::new("nopicture");
+        let intel = record(&dir.0.join("intel"), &INTEL, FORMAT, (0, 20 * S), 0);
+        let empty = BufferWriter::create(&dir.0.join("nvidia"), FORMAT, 300 * S).unwrap();
+        let out = dir.0.join("clip.mp4");
+        let saved = save_joined(&[intel.files(), empty.files()], 30 * S, &out).unwrap();
+        assert_eq!(saved.start, 0);
+        assert!(20 * S - saved.end <= 1, "{}", saved.end);
+    }
+}

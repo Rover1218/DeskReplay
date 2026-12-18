@@ -66,6 +66,17 @@ fn main() -> windows::core::Result<()> {
         let adapter: IDXGIAdapter1 =
             unsafe { factory.EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)? };
         Gpu::for_adapter(adapter, size)?
+    } else if std::env::var("DR_DESKTOP_CHIP").is_ok() {
+        // The chip that really shows the screen, which Windows may not report as such.
+        use deskreplay::win::detect;
+        let size = gpu.size;
+        drop(gpu);
+        let screens = detect::screens()?;
+        let screen = screens
+            .iter()
+            .find(|s| s.primary)
+            .ok_or(windows::Win32::Foundation::E_FAIL)?;
+        Gpu::for_adapter(detect::adapter(screen.chip)?, size)?
     } else {
         gpu
     };

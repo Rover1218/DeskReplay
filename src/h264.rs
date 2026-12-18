@@ -41,11 +41,14 @@ pub fn parameters(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((find(SPS)?, find(PPS)?))
 }
 
-/// The picture as MP4 stores it: each piece after its length, without the settings.
-pub fn for_mp4(data: &[u8], out: &mut Vec<u8>) {
+/// The picture as MP4 stores it: each piece after its length. The settings (SPS and PPS)
+/// are left out unless `with_settings`: a clip that joins the output of two encoders needs
+/// them in every keyframe, because each encoder chooses its own.
+pub fn for_mp4(data: &[u8], with_settings: bool, out: &mut Vec<u8>) {
     out.clear();
     for piece in split(data) {
-        if !matches!(piece[0] & 0x1F, SPS | PPS | DELIMITER) {
+        let kind = piece[0] & 0x1F;
+        if kind != DELIMITER && (with_settings || !matches!(kind, SPS | PPS)) {
             out.extend_from_slice(&(piece.len() as u32).to_be_bytes());
             out.extend_from_slice(piece);
         }
@@ -72,8 +75,20 @@ mod tests {
     #[test]
     fn mp4_form_has_lengths_and_only_the_picture() {
         let mut out = vec![1];
-        for_mp4(KEY, &mut out);
+        for_mp4(KEY, false, &mut out);
         assert_eq!(out, [0, 0, 0, 3, 0x65, 7, 8]);
+    }
+
+    #[test]
+    fn mp4_form_can_keep_the_settings_with_the_picture() {
+        let mut out = Vec::new();
+        for_mp4(KEY, true, &mut out);
+        assert_eq!(
+            out,
+            [
+                0, 0, 0, 4, 0x67, 100, 0, 42, 0, 0, 0, 4, 0x68, 1, 2, 3, 0, 0, 0, 3, 0x65, 7, 8
+            ]
+        );
     }
 
     #[test]

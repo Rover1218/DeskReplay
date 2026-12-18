@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use deskreplay::clip::{SaveError, save_last};
-use deskreplay::library::{clip_name, unique_path};
+use deskreplay::auto::{GameWatch, InFront, is_game};
+use deskreplay::clip::{SaveError, save_joined};
+use deskreplay::library::{clip_name, folder_name, unique_path};
 use deskreplay::mixer::Volumes;
 use deskreplay::packet::TICKS_PER_SECOND;
-use deskreplay::plan::{Method, Plan, choose};
+use deskreplay::plan::{Chip, Method, Plan, Screen, choose};
 use deskreplay::settings::{CaptureChoice, ChipChoice, Settings};
 use deskreplay::win::audio::SoundOptions;
+use deskreplay::win::detect::ChipMeter;
 use deskreplay::win::gpu::Gpu;
 use deskreplay::win::recorder::{Options, Recorder, SourceKind, Store, lock};
 use deskreplay::win::{detect, use_com, verify};
@@ -35,6 +37,15 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 const LONGEST_RETRY_WAIT: u64 = 60;
 /// Extra recording kept beyond the chosen minutes, for the keyframe and sound margins.
 const KEEP_MARGIN: i64 = 20 * TICKS_PER_SECOND;
+/// How often Auto measures whether a game keeps the game chip busy.
+const WATCH_EVERY: Duration = Duration::from_secs(2);
+/// After a move to the other chip failed, recording stays where it is this long.
+const SWITCH_RETRY: Duration = Duration::from_secs(300);
+/// The recording on the chip being left stops once the new one has its first picture. With
+/// no picture by then, the move is undone (before [`STALLED_AFTER`] would restart it all).
+const HANDOVER_LONGEST: Duration = Duration::from_secs(4);
+/// A move to the other chip that has not started by then is given up.
+const SWITCH_HUNG: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -69,12 +80,83 @@ pub struct Started {
 
 struct Running {
     recorder: Recorder,
+    dir: PathBuf,
     started: Instant,
     encoded: u64,
     progress_at: Instant,
     /// New pictures counted at the last tick, and how many arrived in the second before it.
     captured: u64,
     rate: u64,
+}
+
+impl Running {
+    fn new(recorder: Recorder, dir: PathBuf) -> Self {
+        let now = Instant::now();
+        Self {
+            recorder,
+            dir,
+            started: now,
+            encoded: 0,
+            progress_at: now,
+            captured: 0,
+            rate: 0,
+        }
+    }
+
+    fn has_picture(&self) -> bool {
+        self.recorder.counters.encoded.load(Ordering::Relaxed) > 0
+    }
+}
+
+/// Recording from before a move to the other chip, which clips can still reach back into.
+struct Earlier {
+    store: Store,
+    dir: PathBuf,
+    /// When it stopped; `None` while it still runs during the handover.
+    ended: Option<Instant>,
+}
+
+/// A buffer no longer needed, deleted once no clip being saved still reads it.
+struct Leftover {
+    /// Dropped just before the folder is deleted.
+    store: Option<Store>,
+    dir: PathBuf,
+    /// A failed delete was logged already; it is tried again each second.
+    logged: bool,
+}
+
+impl Leftover {
+    fn new(store: Store, dir: PathBuf) -> Self {
+        Self {
+            store: Some(store),
+            dir,
+            logged: false,
+        }
+    }
+
+    /// Deletes the buffer unless a clip being saved still reads it; whether it is gone.
+    fn try_delete(&mut self) -> bool {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|s| Arc::strong_count(s) > 1)
+        {
+            return false;
+        }
+        // Its files close with the last hold on them.
+        self.store = None;
+        match std::fs::remove_dir_all(&self.dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => {
+                if !self.logged {
+                    log(&format!("could not delete {} yet: {e}", self.dir.display()));
+                    self.logged = true;
+                }
+                false
+            }
+        }
+    }
 }
 
 /// What the app should tell the person after an event.
@@ -103,6 +185,25 @@ pub struct Engine {
     saving: Vec<PathBuf>,
     /// `None` until the first check. (`Instant::now() - 30 s` can fail just after boot.)
     disk_checked: Option<Instant>,
+    /// When the recording that can be saved began, across moves between chips.
+    recording_since: Option<Instant>,
+    /// Recording from before moves to the other chip, oldest first.
+    earlier: Vec<Earlier>,
+    /// The recording on the chip being left and its plan, until the new one has its first
+    /// picture.
+    outgoing: Option<(Running, Option<Plan>)>,
+    /// When a move to the other chip began starting, while it does.
+    switching: Option<Instant>,
+    /// No move to the other chip is tried before this, after one failed.
+    no_switch_until: Option<Instant>,
+    /// Moves that failed in a row; each one doubles the wait before the next try.
+    switch_failures: u32,
+    game_watch: GameWatch,
+    meter: Option<ChipMeter>,
+    watched_at: Option<Instant>,
+    /// Windows' counters could not be read; not tried again before this.
+    no_meter_until: Option<Instant>,
+    leftovers: Vec<Leftover>,
 }
 
 impl Engine {
@@ -125,6 +226,17 @@ impl Engine {
             asleep: false,
             saving: Vec::new(),
             disk_checked: None,
+            recording_since: None,
+            earlier: Vec::new(),
+            outgoing: None,
+            switching: None,
+            no_switch_until: None,
+            switch_failures: 0,
+            game_watch: GameWatch::new(false),
+            meter: None,
+            watched_at: None,
+            no_meter_until: None,
+            leftovers: Vec::new(),
         }
     }
 
@@ -146,9 +258,10 @@ impl Engine {
     /// Seconds of recording that could be saved right now.
     pub fn kept_seconds(&self) -> u64 {
         let keep = u64::from(self.settings.keep_minutes) * 60;
-        self.running
-            .as_ref()
-            .map_or(0, |r| r.started.elapsed().as_secs().min(keep))
+        match (&self.running, self.recording_since) {
+            (Some(_), Some(since)) => since.elapsed().as_secs().min(keep),
+            _ => 0,
+        }
     }
 
     /// New pictures in the last second: about the frame rate while something moves.
@@ -161,24 +274,37 @@ impl Engine {
             return;
         }
         self.stop_recording();
-        self.generation += 1;
         self.status = Status::Starting;
         self.retry_at = None;
+        self.spawn_start(start_recording);
+    }
+
+    /// Starts recording on the other chip while the current recording goes on; see
+    /// [`switched`](Self::switched).
+    fn switch_chip(&mut self) {
+        self.switching = Some(Instant::now());
+        self.spawn_start(start_switch);
+    }
+
+    fn spawn_start(&mut self, start: fn(&Settings, bool, Arc<AtomicBool>) -> StartResult) {
+        self.generation += 1;
         let (generation, settings, muted) = (
             self.generation,
             self.settings.clone(),
             self.mic_muted.clone(),
         );
+        let game_running = self.game_watch.game_running();
         let (sender, wake) = (self.sender.clone(), self.wake);
         std::thread::spawn(move || {
             use_com();
-            let result = start_recording(&settings, muted).map(Box::new);
+            let result = start(&settings, game_running, muted).map(Box::new);
             let _ = sender.send(Event::Started(generation, result));
             post(wake);
         });
     }
 
     fn stop_recording(&mut self) {
+        self.end_handover();
         if let Some(running) = self.running.take() {
             self.last_store = Some(running.recorder.store.clone());
             for error in running.recorder.stop() {
@@ -187,6 +313,21 @@ impl Engine {
         }
         // A start still under way is now out of date.
         self.generation += 1;
+        self.switching = None;
+    }
+
+    /// Stops the recording on the chip being left; what it recorded stays for clips.
+    fn end_handover(&mut self) {
+        let Some((old, _)) = self.outgoing.take() else {
+            return;
+        };
+        for error in old.recorder.stop() {
+            log(&format!("while stopping on the chip left: {error}"));
+        }
+        let now = Instant::now();
+        for earlier in self.earlier.iter_mut().filter(|e| e.dir == old.dir) {
+            earlier.ended = Some(now);
+        }
     }
 
     pub fn toggle_pause(&mut self) {
@@ -196,6 +337,7 @@ impl Engine {
         } else {
             self.paused = true;
             self.stop_recording();
+            self.forget_game();
             self.status = Status::Paused;
         }
     }
@@ -207,7 +349,16 @@ impl Engine {
     pub fn sleep(&mut self) {
         self.asleep = true;
         self.stop_recording();
+        self.forget_game();
         self.status = Status::Asleep;
+    }
+
+    /// After a pause or sleep, whether a game runs is found out afresh.
+    fn forget_game(&mut self) {
+        self.game_watch = GameWatch::new(false);
+        self.meter = None;
+        self.watched_at = None;
+        self.no_meter_until = None;
     }
 
     /// After sleep, give Windows a moment before starting again.
@@ -238,6 +389,8 @@ impl Engine {
         self.settings = settings;
         if restart {
             self.failures = 0;
+            self.no_switch_until = None;
+            self.switch_failures = 0;
             self.start();
         }
     }
@@ -247,6 +400,8 @@ impl Engine {
         // No retry may start a recording once the app is quitting.
         self.retry_at = None;
         self.last_store = None;
+        self.earlier.clear();
+        self.leftovers.clear();
         let _ = std::fs::remove_dir_all(Self::buffer_root());
     }
 
@@ -279,6 +434,14 @@ impl Engine {
     /// Runs once a second: restarts a stuck recording and watches the disk.
     pub fn tick(&mut self) -> Option<Notice> {
         let now = Instant::now();
+        if self.switching.is_some_and(|at| now - at > SWITCH_HUNG) {
+            // Whatever that start sends back now is out of date.
+            self.generation += 1;
+            self.switch_failed("the other chip took too long to start");
+        }
+        self.finish_handover(now);
+        self.forget_old_recording(now);
+        self.delete_leftovers();
         let check_disk = self
             .disk_checked
             .is_none_or(|at| now.duration_since(at) >= DISK_CHECK_EVERY);
@@ -309,6 +472,7 @@ impl Engine {
                 self.failures = 0;
             }
         }
+        self.watch_game_chip(now);
         if self.retry_at.is_some_and(|at| now >= at) {
             // Starting while the disk is still full would only throw away what is kept.
             if Self::disk_too_full().is_some() {
@@ -325,20 +489,25 @@ impl Engine {
         let mut notices = Vec::new();
         while let Ok(event) = self.receiver.try_recv() {
             match event {
-                Event::Started(generation, result) if generation == self.generation => match result
-                {
-                    Ok(started) => self.started(*started),
-                    Err(why) => notices.push(self.problem(why)),
-                },
+                Event::Started(generation, result) if generation == self.generation => {
+                    match (result, self.switching.is_some()) {
+                        (Ok(started), false) => self.started(*started),
+                        (Ok(started), true) => self.switched(*started),
+                        (Err(why), false) => notices.push(self.problem(why)),
+                        (Err(why), true) => self.switch_failed(&why),
+                    }
+                }
                 Event::Started(_, Ok(stale)) => {
                     stale.recorder.stop();
+                    let _ = std::fs::remove_dir_all(&stale.dir);
                 }
                 Event::Started(_, Err(_)) => {}
                 Event::Saved(path, result) => {
                     self.saving.retain(|p| p != &path);
                     notices.push(match result {
                         Ok(clip) => {
-                            log(&format!("saved {}", clip.path.display()));
+                            let warning = clip.warning.as_deref().unwrap_or("it plays");
+                            log(&format!("saved {}: {warning}", clip.path.display()));
                             Notice::Saved(clip)
                         }
                         Err(why) => {
@@ -364,27 +533,218 @@ impl Engine {
         ));
         self.plan = Some(started.plan);
         self.last_store = None;
+        self.earlier.clear();
         self.status = Status::Recording;
-        let now = Instant::now();
-        self.running = Some(Running {
-            recorder: started.recorder,
-            started: now,
-            encoded: 0,
-            progress_at: now,
-            captured: 0,
-            rate: 0,
-        });
+        self.recording_since = Some(Instant::now());
+        self.running = Some(Running::new(started.recorder, started.dir));
     }
 
-    /// Saves the last `seconds` as a clip in the background, named after `app` if given.
-    pub fn save(&mut self, seconds: u32, app: Option<&str>) -> Result<(), String> {
-        let store = self
+    /// The other chip is recording now. The recording on the chip being left goes on until
+    /// the new one has its first picture, so clips can join the two without a gap.
+    fn switched(&mut self, started: Started) {
+        self.switching = None;
+        let Some(old) = self.running.take() else {
+            return self.started(started);
+        };
+        log(&format!(
+            "moved recording to {} ({})",
+            started.plan.chip.name,
+            if self.game_watch.game_running() {
+                "a game keeps it busy"
+            } else {
+                "the game chip is free to sleep"
+            }
+        ));
+        self.earlier.push(Earlier {
+            store: old.recorder.store.clone(),
+            dir: old.dir.clone(),
+            ended: None,
+        });
+        let old_plan = self.plan.replace(started.plan);
+        self.outgoing = Some((old, old_plan));
+        self.status = Status::Recording;
+        self.running = Some(Running::new(started.recorder, started.dir));
+    }
+
+    /// Recording stays where it is. Each failure in a row doubles the wait before the next
+    /// try (5, 10, 20, 40, then 80 minutes), since each try wakes the other chip.
+    fn switch_failed(&mut self, why: &str) {
+        self.switching = None;
+        let wait = SWITCH_RETRY * (1 << self.switch_failures.min(4));
+        self.switch_failures += 1;
+        self.no_switch_until = Some(Instant::now() + wait);
+        log(&format!(
+            "could not move recording to the other chip, so it stays where it is for {} \
+             minutes: {why}",
+            wait.as_secs() / 60
+        ));
+    }
+
+    /// Ends the handover once the new chip has its first picture, or undoes the move if the
+    /// new chip fails or gives no picture in time.
+    fn finish_handover(&mut self, now: Instant) {
+        if self.outgoing.is_none() {
+            return;
+        }
+        let Some(new) = &self.running else {
+            return self.end_handover();
+        };
+        let failed = new.recorder.errors().into_iter().next().or_else(|| {
+            (!new.has_picture() && now - new.started > HANDOVER_LONGEST)
+                .then(|| "it gave no picture".to_string())
+        });
+        match failed {
+            Some(why) => self.undo_switch(&why),
+            None if new.has_picture() => {
+                self.switch_failures = 0;
+                self.end_handover();
+            }
+            None => {}
+        }
+    }
+
+    /// Goes back to recording on the chip being left, which never stopped.
+    fn undo_switch(&mut self, why: &str) {
+        let Some((mut old, old_plan)) = self.outgoing.take() else {
+            return;
+        };
+        if let Some(new) = self.running.take() {
+            // A clip being saved may be reading it.
+            let store = new.recorder.store.clone();
+            for error in new.recorder.stop() {
+                log(&format!("while stopping on the chip given up: {error}"));
+            }
+            self.leftovers.push(Leftover::new(store, new.dir));
+        }
+        self.earlier.retain(|e| e.dir != old.dir);
+        // It was not checked while the other chip started: count from now.
+        let counters = &old.recorder.counters;
+        old.encoded = counters.encoded.load(Ordering::Relaxed);
+        old.captured = counters.captured.load(Ordering::Relaxed);
+        old.progress_at = Instant::now();
+        self.plan = old_plan;
+        self.running = Some(old);
+        self.switch_failed(why);
+    }
+
+    /// Deletes buffers no longer needed; one still read or not deletable yet waits for the
+    /// next tick.
+    fn delete_leftovers(&mut self) {
+        self.leftovers.retain_mut(|leftover| !leftover.try_delete());
+    }
+
+    /// Drops recording from before a move to the other chip once it is older than the
+    /// longest clip that can be saved.
+    fn forget_old_recording(&mut self, now: Instant) {
+        let keep = Duration::from_secs(u64::from(self.settings.keep_minutes) * 60)
+            + Duration::from_secs((KEEP_MARGIN / TICKS_PER_SECOND) as u64);
+        let (old, kept): (Vec<Earlier>, Vec<Earlier>) = std::mem::take(&mut self.earlier)
+            .into_iter()
+            .partition(|e| e.ended.is_some_and(|ended| now - ended > keep));
+        self.earlier = kept;
+        self.leftovers.extend(
+            old.into_iter()
+                .map(|Earlier { store, dir, .. }| Leftover::new(store, dir)),
+        );
+    }
+
+    /// Measures how busy other programs keep the game chip, to tell when a game runs: for
+    /// Auto, which moves recording to the chip that fits, and for the game folders.
+    fn watch_game_chip(&mut self, now: Instant) {
+        let Some(plan) = &self.plan else {
+            return;
+        };
+        let (auto, game_chip) = (plan.auto_chips, plan.game_chip);
+        if auto.is_none() && !self.settings.folder_per_game {
+            return self.forget_game();
+        }
+        let due = self.watched_at.is_none_or(|at| now - at >= WATCH_EVERY);
+        if self.running.is_none() || !due {
+            return;
+        }
+        let over = self.watched_at.map_or(WATCH_EVERY, |at| now - at);
+        self.watched_at = Some(now);
+        let Some(meter) = &mut self.meter else {
+            return self.open_meter(now);
+        };
+        let Some(reading) = meter.others_use(game_chip) else {
+            return;
+        };
+        self.game_watch
+            .add_from(reading.percent, reading.busiest, over);
+        if let Some(auto) = auto {
+            self.follow_game(auto.game, auto.desktop, now);
+        }
+    }
+
+    /// Starts measuring; the first reading only sets the starting point for the next.
+    fn open_meter(&mut self, now: Instant) {
+        if self.no_meter_until.is_some_and(|until| now < until) {
+            return;
+        }
+        self.meter = ChipMeter::new();
+        if self.meter.is_none() {
+            log("Windows' graphics counters could not be read; trying again in 5 minutes");
+            self.no_meter_until = Some(now + SWITCH_RETRY);
+        }
+    }
+
+    /// Moves recording to the game chip while a game runs, and back when it has ended.
+    fn follow_game(&mut self, game: i64, desktop: i64, now: Instant) {
+        let wanted = if self.game_watch.game_running() {
+            game
+        } else {
+            desktop
+        };
+        let on = self.plan.as_ref().map(|p| p.chip.id);
+        let moving = self.switching.is_some() || self.outgoing.is_some();
+        let allowed = self.no_switch_until.is_none_or(|until| now >= until);
+        if on != Some(wanted) && !moving && allowed {
+            self.switch_chip();
+        }
+    }
+
+    /// Whether `app` is a game, so its clips go in a folder named after it.
+    pub fn is_game(&self, app: &detect::App) -> bool {
+        is_game(&InFront {
+            listed: app.listed_game,
+            fullscreen: app.fullscreen,
+            busy_on_game_chip: self.game_watch.is_player(app.process),
+            game_chip_shows_desktop: self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.game_chip == p.screen.chip),
+        })
+    }
+
+    /// The folder a clip goes in: the game's own, "Desktop" for everything else, or the
+    /// clips folder itself when the person turned game folders off.
+    fn folder_for(&self, game: Option<&str>) -> PathBuf {
+        let root = self.clips_folder();
+        if self.settings.folder_per_game {
+            root.join(folder_name(game))
+        } else {
+            root
+        }
+    }
+
+    /// Saves the last `seconds` as a clip in the background. `app` is the program in front,
+    /// which names the clip if the person wants that; `game` says whether it is a game.
+    pub fn save(&mut self, seconds: u32, app: Option<&str>, game: bool) -> Result<(), String> {
+        let current = self
             .running
             .as_ref()
             .map(|r| r.recorder.store.clone())
             .or_else(|| self.last_store.clone())
             .ok_or("Nothing has been recorded yet.")?;
-        let folder = self.clips_folder();
+        // Recording from before a move to the other chip comes first.
+        let stores: Vec<Store> = self
+            .earlier
+            .iter()
+            .map(|e| e.store.clone())
+            .chain(std::iter::once(current))
+            .collect();
+        let folder = self.folder_for(app.filter(|_| game));
         std::fs::create_dir_all(&folder)
             .map_err(|e| format!("Cannot use {}: {e}", folder.display()))?;
         let app = app.filter(|_| self.settings.name_after_app);
@@ -401,7 +761,7 @@ impl Engine {
         let expect_sound = self.settings.system_sound || self.settings.mic;
         std::thread::spawn(move || {
             use_com();
-            let result = save_clip(&store, seconds, &path, expect_sound);
+            let result = save_clip(&stores, seconds, &path, expect_sound);
             let _ = sender.send(Event::Saved(path, result));
             post(wake);
         });
@@ -429,10 +789,12 @@ fn clean_buffer(current: &Path) {
 fn attempts(settings: &Settings) -> Vec<Settings> {
     let mut list = vec![settings.clone()];
     if settings.chip == ChipChoice::Auto {
-        list.push(Settings {
-            chip: ChipChoice::Desktop,
-            ..settings.clone()
-        });
+        for chip in [ChipChoice::Desktop, ChipChoice::Game] {
+            list.push(Settings {
+                chip,
+                ..settings.clone()
+            });
+        }
     }
     if settings.capture == CaptureChoice::Auto {
         list.push(Settings {
@@ -443,18 +805,33 @@ fn attempts(settings: &Settings) -> Vec<Settings> {
     list
 }
 
-fn start_recording(settings: &Settings, muted: Arc<AtomicBool>) -> Result<Started, String> {
+/// A recording that started, or why it could not.
+type StartResult = Result<Started, String>;
+
+/// The chips and screens there are now, and whether Windows Graphics Capture works.
+fn find_hardware() -> Result<(Vec<Chip>, Vec<Screen>, bool), String> {
     let chips = detect::chips()
         .map_err(|e| format!("Graphics chips could not be listed: {}", e.message()))?;
     let screens =
         detect::screens().map_err(|e| format!("Screens could not be listed: {}", e.message()))?;
-    let wgc = detect::wgc_supported();
+    Ok((chips, screens, detect::wgc_supported()))
+}
+
+fn start_recording(settings: &Settings, game_running: bool, muted: Arc<AtomicBool>) -> StartResult {
+    let (chips, screens, wgc) = find_hardware()?;
+    let auto_chips = choose(settings, &screens, &chips, wgc, game_running)?.auto_chips;
     let mut tried: Vec<(i64, Method)> = Vec::new();
     let mut errors = Vec::new();
     for attempt in attempts(settings) {
-        let plan = choose(&attempt, &screens, &chips, wgc)?;
+        let mut plan = choose(&attempt, &screens, &chips, wgc, game_running)?;
         if tried.contains(&(plan.chip.id, plan.method)) {
             continue;
+        }
+        if plan.method == Method::Wgc && plan.auto_chips.is_none() && auto_chips.is_some() {
+            // Auto's first choice could not record: keep watching, so recording can move
+            // back to it later.
+            plan.auto_chips = auto_chips;
+            plan.why = "Auto's first choice could not record, so this chip does for now.".into();
         }
         tried.push((plan.chip.id, plan.method));
         match start_plan(&attempt, plan.clone(), muted.clone()) {
@@ -465,7 +842,15 @@ fn start_recording(settings: &Settings, muted: Arc<AtomicBool>) -> Result<Starte
     Err(errors.join("; "))
 }
 
-fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> Result<Started, String> {
+/// Starts recording on the chip Auto wants now, without trying other choices: if that
+/// fails, recording simply stays where it is.
+fn start_switch(settings: &Settings, game_running: bool, muted: Arc<AtomicBool>) -> StartResult {
+    let (chips, screens, wgc) = find_hardware()?;
+    let plan = choose(settings, &screens, &chips, wgc, game_running)?;
+    start_plan(settings, plan, muted)
+}
+
+fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> StartResult {
     let monitor = detect::monitor(&plan.screen.device).ok_or("the screen is no longer there")?;
     let adapter = detect::adapter(plan.chip.id).map_err(|e| e.message())?;
     let gpu = Gpu::for_chip(adapter, monitor, plan.screen.size).map_err(|e| e.message())?;
@@ -511,25 +896,31 @@ fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> Result
     })
 }
 
+/// Saves from `stores`, stretches of recording one after another, oldest first.
 fn save_clip(
-    store: &Store,
+    stores: &[Store],
     seconds: u32,
     path: &Path,
     expect_sound: bool,
 ) -> Result<SavedClip, String> {
     let ticks = i64::from(seconds) * TICKS_PER_SECOND;
-    let files = || -> Result<Vec<PathBuf>, String> {
-        let mut store = lock(store);
-        store
-            .flush()
-            .map_err(|e| format!("The buffer could not be written: {e}"))?;
-        Ok(store.files())
+    let stretches = || -> Result<Vec<Vec<PathBuf>>, String> {
+        stores
+            .iter()
+            .map(|store| {
+                let mut store = lock(store);
+                store
+                    .flush()
+                    .map_err(|e| format!("The buffer could not be written: {e}"))?;
+                Ok(store.files())
+            })
+            .collect()
     };
-    let saved = match save_last(&files()?, ticks, path) {
+    let saved = match save_joined(&stretches()?, ticks, path) {
         // The recorder may have been replacing a buffer file at that moment; once more.
         Err(SaveError::Io(_)) => {
             std::thread::sleep(Duration::from_millis(500));
-            save_last(&files()?, ticks, path)
+            save_joined(&stretches()?, ticks, path)
         }
         other => other,
     }

@@ -102,7 +102,7 @@ struct App {
     told_about_tray: bool,
     /// The last program the user was in (process id, name), for naming clips saved from the
     /// tray or the window, which are in front themselves by then. No name means the desktop.
-    last_app: (u32, Option<String>),
+    last_app: (u32, Option<detect::App>),
     /// The clip being renamed, kept by path because the list can refill during the edit.
     renaming: Option<PathBuf>,
 }
@@ -557,15 +557,19 @@ impl App {
     }
 
     fn save(&mut self, seconds: u32) {
-        self.note_foreground();
-        let app = self.last_app.1.clone();
-        if let Err(why) = self.engine.save(seconds, app.as_deref()) {
+        // Looked up afresh: a game may have gone full screen since it came to the front.
+        self.note_foreground(true);
+        let app = self.last_app.1.as_ref();
+        let game = app.is_some_and(|a| self.engine.is_game(a));
+        let name = app.map(|a| a.name.clone());
+        if let Err(why) = self.engine.save(seconds, name.as_deref(), game) {
             self.tray.balloon("Clip not saved", &why, true);
         }
     }
 
-    /// Remembers which program the user is in, ignoring this app and the taskbar.
-    fn note_foreground(&mut self) {
+    /// Remembers which program the user is in, ignoring this app and the taskbar. Looking
+    /// it up reads the program file, so unless `fresh`, only when the program changes.
+    fn note_foreground(&mut self, fresh: bool) {
         let window = unsafe { GetForegroundWindow() };
         if window.is_invalid() || is_taskbar(window) {
             return;
@@ -575,9 +579,8 @@ impl App {
         if process == 0 || process == unsafe { GetCurrentProcessId() } {
             return;
         }
-        // Looking up the name reads the program file, so only when the program changes.
-        if process != self.last_app.0 {
-            self.last_app = (process, detect::foreground_app().map(|a| a.name));
+        if fresh || process != self.last_app.0 {
+            self.last_app = (process, detect::foreground_app());
         }
     }
 
@@ -693,7 +696,7 @@ fn tick(timer: bool) {
             app.react(later);
         }
         if timer {
-            app.note_foreground();
+            app.note_foreground(false);
         }
         let mut notices = app.engine.events();
         if timer {

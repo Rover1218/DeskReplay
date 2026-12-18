@@ -112,6 +112,7 @@ fn app_choice() -> Result<(windows::Win32::Graphics::Gdi::HMONITOR, Gpu), String
         &screens,
         &chips,
         detect::wgc_supported(),
+        false,
     )?;
     let monitor = detect::monitor(&plan.screen.device).ok_or("screen not found")?;
     println!(

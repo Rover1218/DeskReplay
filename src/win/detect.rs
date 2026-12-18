@@ -231,6 +231,8 @@ pub struct App {
     pub process: u32,
     /// Covers its whole screen, as games usually do.
     pub fullscreen: bool,
+    /// Windows' Game Bar knows it as a game.
+    pub listed_game: bool,
 }
 
 /// Programs that are the desktop itself rather than something to name a clip after.
@@ -270,6 +272,7 @@ pub fn foreground_app() -> Option<App> {
             name,
             process,
             fullscreen: covers_screen(window),
+            listed_game: is_listed(&windows_games(), &path),
         })
     }
 }
@@ -362,7 +365,7 @@ pub fn chip_users(wait: std::time::Duration) -> Vec<ChipUse> {
             PdhCollectQueryData(query);
             std::thread::sleep(wait);
             PdhCollectQueryData(query);
-            for (name, percent) in counter_values(counter) {
+            for (name, percent) in counter_values(counter).unwrap_or_default() {
                 let (Some(process), Some(chip)) = (process_in_name(&name), chip_in_name(&name))
                 else {
                     continue;
@@ -384,6 +387,194 @@ pub fn chip_users(wait: std::time::Duration) -> Vec<ChipUse> {
     }
     uses.sort_by(|a, b| b.percent.total_cmp(&a.percent));
     uses
+}
+
+/// Windows' own programs that draw the desktop. They work on the game chip for others, this
+/// app included, so their use says nothing about a game.
+const DISPLAY_PROGRAMS: [&str; 2] = ["dwm.exe", "csrss.exe"];
+/// How often the list of programs to leave out is looked up again (Windows restarts its
+/// display programs after a driver update, under new numbers).
+const IGNORE_REFRESH: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Measures again and again how busy other programs keep a graphics chip, from the same
+/// counters Task Manager reads. Reading them does not wake a sleeping chip.
+pub struct ChipMeter {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+    ignore: Vec<u32>,
+    ignore_found: std::time::Instant,
+}
+
+impl ChipMeter {
+    /// Starts measuring; `None` if Windows' counters cannot be read.
+    pub fn new() -> Option<Self> {
+        let path = HSTRING::from(r"\GPU Engine(*)\Utilization Percentage");
+        let (mut query, mut counter) = (PDH_HQUERY::default(), PDH_HCOUNTER::default());
+        // SAFETY: the handles are written by Windows; the query is closed on every way out,
+        // here or in `drop`.
+        unsafe {
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != ERROR_SUCCESS.0 {
+                return None;
+            }
+            if PdhAddEnglishCounterW(query, &path, 0, &mut counter) != ERROR_SUCCESS.0 {
+                PdhCloseQuery(query);
+                return None;
+            }
+            PdhCollectQueryData(query);
+        }
+        Some(Self {
+            query,
+            counter,
+            ignore: ignored_processes(),
+            ignore_found: std::time::Instant::now(),
+        })
+    }
+
+    /// How busy programs other than this app and Windows' display programs kept `chip`
+    /// since the last call; `None` if Windows could not say this time.
+    pub fn others_use(&mut self, chip: i64) -> Option<ChipReading> {
+        if self.ignore_found.elapsed() > IGNORE_REFRESH {
+            self.ignore = ignored_processes();
+            self.ignore_found = std::time::Instant::now();
+        }
+        // SAFETY: the query and counter stay open until `drop`.
+        let values = unsafe {
+            if PdhCollectQueryData(self.query) != ERROR_SUCCESS.0 {
+                return None;
+            }
+            counter_values(self.counter)?
+        };
+        // Windows' own display programs always use some chip, so no values at all is a
+        // failed reading, not an idle chip.
+        if values.is_empty() {
+            return None;
+        }
+        Some(others_use(&values, chip, &self.ignore))
+    }
+}
+
+impl Drop for ChipMeter {
+    fn drop(&mut self) {
+        // SAFETY: the query was opened in `new` and is closed only here.
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+fn ignored_processes() -> Vec<u32> {
+    // SAFETY: takes nothing and cannot fail.
+    let own = unsafe { GetCurrentProcessId() };
+    let display = processes()
+        .into_iter()
+        .filter(|(_, exe)| DISPLAY_PROGRAMS.iter().any(|d| exe.eq_ignore_ascii_case(d)))
+        .map(|(process, _)| process);
+    [own, SYSTEM_PROCESS].into_iter().chain(display).collect()
+}
+
+/// How busy other programs keep a graphics chip.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChipReading {
+    /// Percent of the time its busiest engine works for them.
+    pub percent: f64,
+    /// The program that draws most (as games do), with how busy it keeps the 3D engine.
+    pub busiest: Option<(u32, f64)>,
+}
+
+/// How busy programs other than `ignore` keep `chip`, from counter values named like
+/// `pid_1234_luid_0x00000000_0x0000D1C2_phys_0_eng_0_engtype_3D`. Use of each engine (3D,
+/// copy, video…) is added up over the programs; the busiest engine counts, as in Task
+/// Manager. Only drawing counts toward the busiest program, so a video player is not
+/// taken for a game.
+pub fn others_use(values: &[(String, f64)], chip: i64, ignore: &[u32]) -> ChipReading {
+    let mut engines: Vec<(&str, f64)> = Vec::new();
+    let mut drawers: Vec<(u32, f64)> = Vec::new();
+    for (name, percent) in values {
+        let (Some(process), Some(on)) = (process_in_name(name), chip_in_name(name)) else {
+            continue;
+        };
+        let Some(engine) = name.find("_phys_").map(|at| &name[at..]) else {
+            continue;
+        };
+        if on != chip || ignore.contains(&process) {
+            continue;
+        }
+        match engines.iter_mut().find(|(e, _)| *e == engine) {
+            Some((_, total)) => *total += percent,
+            None => engines.push((engine, *percent)),
+        }
+        if !engine.ends_with("_engtype_3D") {
+            continue;
+        }
+        match drawers.iter_mut().find(|(p, _)| *p == process) {
+            Some((_, total)) => *total += percent,
+            None => drawers.push((process, *percent)),
+        }
+    }
+    let busiest = drawers
+        .into_iter()
+        .filter(|(_, total)| *total > 0.0)
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    ChipReading {
+        percent: engines.iter().map(|(_, total)| *total).fold(0.0, f64::max),
+        busiest,
+    }
+}
+
+/// The program files Windows' Game Bar has recognised as games on this PC.
+pub fn windows_games() -> Vec<String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW,
+        RegOpenKeyExW,
+    };
+    let mut found = Vec::new();
+    let mut key = HKEY::default();
+    // SAFETY: every buffer handed to Windows is a local array with its true size, Windows
+    // writes at most that much (a value that does not fit is an error, and skipped), and the
+    // key opened here is closed before leaving.
+    unsafe {
+        let children = windows::core::w!(r"System\GameConfigStore\Children");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, children, Some(0), KEY_READ, &mut key).is_err() {
+            return found;
+        }
+        for index in 0.. {
+            let mut name = [0u16; 256];
+            let mut name_len = name.len() as u32;
+            let listed = RegEnumKeyExW(
+                key,
+                index,
+                Some(PWSTR(name.as_mut_ptr())),
+                &mut name_len,
+                None,
+                None,
+                None,
+                None,
+            );
+            if listed.is_err() {
+                break;
+            }
+            let mut path = [0u16; 1024];
+            let mut size = (path.len() * 2) as u32;
+            let read = RegGetValueW(
+                key,
+                PCWSTR(name.as_ptr()),
+                windows::core::w!("MatchedExeFullPath"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(path.as_mut_ptr().cast()),
+                Some(&mut size),
+            );
+            if read.is_ok() {
+                let chars = (size as usize / 2).saturating_sub(1);
+                found.push(String::from_utf16_lossy(&path[..chars]));
+            }
+        }
+        let _ = RegCloseKey(key);
+    }
+    found
+}
+
+/// Whether `path`, a program file, is on a list from [`windows_games`].
+pub fn is_listed(listed: &[String], path: &str) -> bool {
+    listed.iter().any(|game| game.eq_ignore_ascii_case(path))
 }
 
 /// How busy each graphics chip is for `process`, in percent.
@@ -430,33 +621,43 @@ fn system_program_path(process: u32) -> Option<String> {
 
 /// The file name of a running program, from Windows' list of processes.
 fn exe_name(process: u32) -> Option<String> {
+    processes()
+        .into_iter()
+        .find(|(id, _)| *id == process)
+        .map(|(_, exe)| exe)
+}
+
+/// Every running program's process id and file name, such as "dwm.exe".
+fn processes() -> Vec<(u32, String)> {
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
+    let mut found = Vec::new();
+    // SAFETY: `entry` carries its own size as Windows requires, its name is read only up to
+    // the end of its array, and the snapshot is closed before leaving.
     unsafe {
-        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return found;
+        };
         let mut entry = PROCESSENTRY32W {
             dwSize: size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut found = None;
         let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
         while more {
-            if entry.th32ProcessID == process {
-                let len = entry
-                    .szExeFile
-                    .iter()
-                    .position(|c| *c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                found = Some(String::from_utf16_lossy(&entry.szExeFile[..len]));
-                break;
-            }
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|c| *c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            found.push((entry.th32ProcessID, exe));
             more = Process32NextW(snapshot, &mut entry).is_ok();
         }
         let _ = CloseHandle(snapshot);
-        found
     }
+    found
 }
 
 fn process_in_name(name: &str) -> Option<u32> {
@@ -464,36 +665,66 @@ fn process_in_name(name: &str) -> Option<u32> {
     rest[..rest.find('_')?].parse().ok()
 }
 
-unsafe fn counter_values(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
-    let (mut bytes, mut count) = (0u32, 0u32);
-    unsafe {
-        PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None);
+/// The counter's values by name, or `None` if Windows could not give them. Values Windows
+/// marks as not valid (a program that just ended, say) are left out.
+///
+/// # Safety
+/// `counter` must belong to a query that is still open.
+unsafe fn counter_values(counter: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
+    // Programs can start between asking for the size and reading, so try a few times.
+    for _ in 0..3 {
+        let (mut bytes, mut count) = (0u32, 0u32);
+        // SAFETY: with no buffer, Windows only writes the sizes it needs.
+        unsafe {
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut bytes, &mut count, None)
+        };
         if bytes == 0 {
-            return Vec::new();
+            return None;
         }
-        // Enough u64s for the items and the names that follow them.
+        // Enough u64s, so 8-byte aligned, for the items and the names that follow them.
         let mut buffer = vec![0u64; (bytes as usize).div_ceil(8)];
         let items = buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-        if PdhGetFormattedCounterArrayW(
-            counter,
-            PDH_FMT_DOUBLE,
-            &mut bytes,
-            &mut count,
-            Some(items),
-        ) != ERROR_SUCCESS.0
-        {
-            return Vec::new();
+        // SAFETY: `buffer` holds at least `bytes` bytes, as Windows asked for.
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(
+                counter,
+                PDH_FMT_DOUBLE,
+                &mut bytes,
+                &mut count,
+                Some(items),
+            )
+        };
+        if status == PDH_MORE_DATA {
+            continue;
         }
-        std::slice::from_raw_parts(items, count as usize)
+        if status != ERROR_SUCCESS.0 {
+            return None;
+        }
+        // SAFETY: Windows filled `count` items at the start of `buffer`, which lives until
+        // the names they point to have been copied out below.
+        let filled = unsafe { std::slice::from_raw_parts(items, count as usize) };
+        let values = filled
             .iter()
-            .map(|item| {
-                (
-                    item.szName.to_string().unwrap_or_default(),
-                    item.FmtValue.Anonymous.doubleValue,
+            .filter(|item| {
+                matches!(
+                    item.FmtValue.CStatus,
+                    PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA
                 )
             })
-            .collect()
+            .map(|item| {
+                // SAFETY: the name is a text Windows wrote into `buffer`; with
+                // PDH_FMT_DOUBLE the value is the double.
+                unsafe {
+                    (
+                        item.szName.to_string().unwrap_or_default(),
+                        item.FmtValue.Anonymous.doubleValue,
+                    )
+                }
+            })
+            .collect();
+        return Some(values);
     }
+    None
 }
 
 /// Reads the chip out of a counter name such as
@@ -515,6 +746,58 @@ mod tests {
         assert_eq!(chip_in_name(name), Some(0xD1C2));
         assert_eq!(chip_in_name("pid_1_luid_0x"), None);
         assert_eq!(process_in_name(name), Some(1234));
+    }
+
+    #[test]
+    fn the_busiest_engine_counts_without_this_app_or_windows_display_programs() {
+        let name = |pid: u32, chip: u32, engine: u32, kind: &str| {
+            format!("pid_{pid}_luid_0x00000000_0x{chip:08X}_phys_0_eng_{engine}_engtype_{kind}")
+        };
+        let values = vec![
+            (name(100, 0xD1C2, 0, "3D"), 30.0),
+            (name(200, 0xD1C2, 0, "3D"), 15.0),
+            (name(100, 0xD1C2, 5, "Copy"), 40.0),
+            // This app, recording on the chip.
+            (name(7, 0xD1C2, 0, "3D"), 90.0),
+            // Another chip.
+            (name(100, 0x0001, 0, "3D"), 99.0),
+            ("not a counter".to_string(), 50.0),
+        ];
+        let reading = others_use(&values, 0xD1C2, &[7]);
+        assert_eq!(
+            (reading.percent, reading.busiest),
+            (45.0, Some((100, 30.0)))
+        );
+        let none = others_use(&values, 0xD1C2, &[7, 100, 200]);
+        assert_eq!((none.percent, none.busiest), (0.0, None));
+    }
+
+    #[test]
+    fn the_program_that_draws_most_is_named_not_one_that_plays_a_video() {
+        let name = |pid: u32, engine: u32, kind: &str| {
+            format!("pid_{pid}_luid_0x00000000_0x0000D1C2_phys_0_eng_{engine}_engtype_{kind}")
+        };
+        let values = vec![
+            (name(100, 0, "3D"), 25.0),
+            (name(300, 0, "3D"), 2.0),
+            (name(300, 3, "VideoDecode"), 60.0),
+        ];
+        let reading = others_use(&values, 0xD1C2, &[]);
+        assert_eq!(
+            (reading.percent, reading.busiest),
+            (60.0, Some((100, 25.0)))
+        );
+    }
+
+    #[test]
+    fn windows_game_list_matches_the_program_whatever_the_case() {
+        let listed = vec![r"D:\Riot Games\VALORANT\live\VALORANT-Win64-Shipping.exe".to_string()];
+        assert!(is_listed(
+            &listed,
+            r"d:\riot games\valorant\live\valorant-win64-shipping.exe"
+        ));
+        assert!(!is_listed(&listed, r"C:\Program Files\Opera GX\opera.exe"));
+        assert!(!is_listed(&[], r"C:\game.exe"));
     }
 
     #[test]

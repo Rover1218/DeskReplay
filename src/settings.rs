@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 /// Which graphics chip records and encodes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChipChoice {
-    /// The game chip when there is one: its memory is on the graphics card, not in RAM.
+    /// The chip that shows the desktop, so the game chip can sleep, and the game chip while
+    /// a game keeps it busy anyway. On a PC with one chip, that chip.
     #[default]
     Auto,
     /// The chip that shows the desktop. Lets the game chip sleep, uses more RAM.
@@ -142,6 +143,8 @@ pub struct Settings {
     pub clips_folder: Option<PathBuf>,
     /// Starts each clip's name with the program that was in front, such as "Valorant".
     pub name_after_app: bool,
+    /// Saves each game's clips in a folder named after it, and other clips in "Desktop".
+    pub folder_per_game: bool,
     pub save_hotkey: Hotkey,
     pub pause_hotkey: Hotkey,
     pub mic_hotkey: Hotkey,
@@ -177,6 +180,7 @@ impl Default for Settings {
             mic_volume: 100,
             clips_folder: None,
             name_after_app: true,
+            folder_per_game: true,
             // NVIDIA's overlay uses Alt+F10; these do not clash with it.
             save_hotkey: Hotkey::ctrl_shift(VK_F1 + 9),
             pause_hotkey: Hotkey::ctrl_shift(VK_F1 + 8),
@@ -286,6 +290,7 @@ mod tests {
         );
         assert_eq!(s.save_hotkey.text(), "Ctrl+Shift+F10");
         assert_eq!(s.pause_hotkey.text(), "Ctrl+Shift+F9");
+        assert!(s.folder_per_game);
     }
 
     #[test]

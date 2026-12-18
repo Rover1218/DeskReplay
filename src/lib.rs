@@ -1,6 +1,7 @@
 //! DeskReplay: keeps the last few minutes of the screen and sound on disk.
 
 pub mod audio_clock;
+pub mod auto;
 pub mod buffer;
 pub mod clip;
 pub mod h264;

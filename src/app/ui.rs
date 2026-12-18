@@ -235,12 +235,19 @@ pub fn hotkey(hwnd: HWND) -> Hotkey {
 /// A list with columns, such as the clips.
 pub struct List(pub HWND);
 
+/// How a list column lines up its text: words to the left, numbers to the right.
+#[derive(Clone, Copy)]
+pub enum Align {
+    Left,
+    Right,
+}
+
 impl List {
     pub fn create(
         b: &Builder,
         rect: (i32, i32, i32, i32),
         id: i32,
-        columns: &[(&str, i32)],
+        columns: &[(&str, i32, Align)],
     ) -> Self {
         let style = LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL | LVS_EDITLABELS;
         let hwnd = b.add(
@@ -259,11 +266,14 @@ impl List {
             extended as isize,
         );
         let _ = unsafe { SetWindowTheme(hwnd, w!("Explorer"), PCWSTR::null()) };
-        for (i, (title, width)) in columns.iter().enumerate() {
+        for (i, (title, width, align)) in columns.iter().enumerate() {
             let title = HSTRING::from(*title);
             let column = LVCOLUMNW {
                 mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
-                fmt: if i == 0 { LVCFMT_LEFT } else { LVCFMT_RIGHT },
+                fmt: match align {
+                    Align::Left => LVCFMT_LEFT,
+                    Align::Right => LVCFMT_RIGHT,
+                },
                 cx: b.px(*width),
                 pszText: windows::core::PWSTR(title.as_ptr() as *mut _),
                 ..Default::default()

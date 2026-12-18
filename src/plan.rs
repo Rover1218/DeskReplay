@@ -36,6 +36,15 @@ pub enum Method {
     Duplication,
 }
 
+/// The two chips Auto moves recording between.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutoChips {
+    /// Shows the screen being recorded; used while no game runs, so the game chip can sleep.
+    pub desktop: i64,
+    /// Used while a game keeps it busy anyway.
+    pub game: i64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     pub screen: Screen,
@@ -46,6 +55,10 @@ pub struct Plan {
     pub bitrate: u32,
     /// One sentence on why this chip was picked.
     pub why: String,
+    /// Set when Auto may move recording to the other chip as games start and end.
+    pub auto_chips: Option<AutoChips>,
+    /// The chip games run on, which is watched to tell when one is running.
+    pub game_chip: i64,
 }
 
 /// Screen size shrunk to at most `max_height` lines (0 = no limit), even in both directions.
@@ -61,11 +74,14 @@ pub fn output_size((w, h): (u32, u32), max_height: u32) -> (u32, u32) {
     (w & !1, h & !1)
 }
 
+/// Picks the screen, chip and capture method. `game_running` says whether a game keeps the
+/// game chip busy, which Auto follows.
 pub fn choose(
     settings: &Settings,
     screens: &[Screen],
     chips: &[Chip],
     wgc: bool,
+    game_running: bool,
 ) -> Result<Plan, String> {
     let screen = screens
         .iter()
@@ -99,17 +115,37 @@ pub fn choose(
                 "You chose the chip that shows the desktop.",
             ),
             ChipChoice::Game => (game.or(desktop), "You chose the chip games run on."),
-            ChipChoice::Auto if game.is_some() => (
-                game,
-                "Its memory is on the graphics card, so recording uses very little RAM.",
-            ),
-            ChipChoice::Auto => (desktop, "It shows the desktop and has a video encoder."),
+            ChipChoice::Auto => match (desktop, game) {
+                (Some(_), Some(_)) if game_running => (
+                    game,
+                    "A game is running on it, so it is awake anyway, and recording there \
+                     uses less RAM. Recording moves back to the desktop chip when the game ends.",
+                ),
+                (Some(_), Some(_)) => (
+                    desktop,
+                    "It shows the desktop, so the game chip can sleep and save battery. \
+                     Recording moves to the game chip while a game runs on it.",
+                ),
+                (Some(_), None) => (desktop, "It shows the desktop and has a video encoder."),
+                (None, _) => (
+                    game,
+                    "The chip that shows the desktop has no video encoder.",
+                ),
+            },
         }
+    };
+    let auto_chips = match (settings.chip, method, desktop, game) {
+        (ChipChoice::Auto, Method::Wgc, Some(desktop), Some(game)) => Some(AutoChips {
+            desktop: desktop.id,
+            game: game.id,
+        }),
+        _ => None,
     };
     let chip = chip
         .or_else(any)
         .ok_or("No graphics chip here can encode H.264 video.")?
         .clone();
+    let game_chip = chips.iter().find(|c| c.game).map_or(screen.chip, |c| c.id);
     let size = output_size(screen.size, settings.max_height);
     Ok(Plan {
         bitrate: settings.bitrate(size),
@@ -118,6 +154,8 @@ pub fn choose(
         chip,
         method,
         size,
+        auto_chips,
+        game_chip,
     })
 }
 
@@ -154,13 +192,57 @@ mod tests {
     }
 
     #[test]
-    fn auto_records_on_the_game_chip_of_a_laptop() {
+    fn auto_records_on_the_desktop_chip_while_no_game_runs() {
         let (screens, chips) = laptop();
-        let plan = choose(&Settings::default(), &screens, &chips, true).unwrap();
+        let plan = choose(&Settings::default(), &screens, &chips, true, false).unwrap();
         assert_eq!(
             (plan.chip.id, plan.method, plan.size),
-            (NVIDIA, Method::Wgc, (1920, 1080))
+            (INTEL, Method::Wgc, (1920, 1080))
         );
+        assert_eq!(
+            plan.auto_chips,
+            Some(AutoChips {
+                desktop: INTEL,
+                game: NVIDIA
+            })
+        );
+    }
+
+    #[test]
+    fn auto_moves_to_the_game_chip_while_a_game_runs_on_it() {
+        let (screens, chips) = laptop();
+        let plan = choose(&Settings::default(), &screens, &chips, true, true).unwrap();
+        assert_eq!(plan.chip.id, NVIDIA);
+        assert!(plan.auto_chips.is_some());
+    }
+
+    #[test]
+    fn a_chosen_chip_never_moves() {
+        let (screens, chips) = laptop();
+        for chip in [ChipChoice::Desktop, ChipChoice::Game] {
+            let settings = Settings {
+                chip,
+                ..Settings::default()
+            };
+            for game in [false, true] {
+                let plan = choose(&settings, &screens, &chips, true, game).unwrap();
+                assert_eq!(plan.auto_chips, None, "{chip:?}");
+                let expected = if chip == ChipChoice::Desktop {
+                    INTEL
+                } else {
+                    NVIDIA
+                };
+                assert_eq!(plan.chip.id, expected, "{chip:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn auto_stays_on_the_game_chip_when_the_desktop_chip_cannot_encode() {
+        let (screens, mut chips) = laptop();
+        chips[0].encoder = None;
+        let plan = choose(&Settings::default(), &screens, &chips, true, false).unwrap();
+        assert_eq!((plan.chip.id, plan.auto_chips), (NVIDIA, None));
     }
 
     #[test]
@@ -171,7 +253,10 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            choose(&settings, &screens, &chips, true).unwrap().chip.id,
+            choose(&settings, &screens, &chips, true, true)
+                .unwrap()
+                .chip
+                .id,
             INTEL
         );
     }
@@ -184,15 +269,16 @@ mod tests {
             chip: ChipChoice::Game,
             ..Settings::default()
         };
-        let plan = choose(&settings, &screens, &chips, true).unwrap();
+        let plan = choose(&settings, &screens, &chips, true, true).unwrap();
         assert_eq!((plan.chip.id, plan.method), (INTEL, Method::Duplication));
+        assert_eq!(plan.auto_chips, None);
     }
 
     #[test]
     fn without_graphics_capture_falls_back_to_duplication() {
         let (screens, chips) = laptop();
         assert_eq!(
-            choose(&Settings::default(), &screens, &chips, false)
+            choose(&Settings::default(), &screens, &chips, false, false)
                 .unwrap()
                 .method,
             Method::Duplication
@@ -203,23 +289,39 @@ mod tests {
     fn a_chip_without_encoder_is_skipped() {
         let (screens, mut chips) = laptop();
         chips[1].encoder = None;
-        assert_eq!(
-            choose(&Settings::default(), &screens, &chips, true)
-                .unwrap()
-                .chip
-                .id,
-            INTEL
-        );
+        let plan = choose(&Settings::default(), &screens, &chips, true, true).unwrap();
+        assert_eq!((plan.chip.id, plan.auto_chips), (INTEL, None));
         chips[0].encoder = None;
-        assert!(choose(&Settings::default(), &screens, &chips, true).is_err());
+        assert!(choose(&Settings::default(), &screens, &chips, true, true).is_err());
+    }
+
+    #[test]
+    fn games_are_looked_for_on_the_chip_windows_gives_games() {
+        let (screens, chips) = laptop();
+        for chip in [ChipChoice::Auto, ChipChoice::Desktop, ChipChoice::Game] {
+            let settings = Settings {
+                chip,
+                ..Settings::default()
+            };
+            let plan = choose(&settings, &screens, &chips, true, false).unwrap();
+            assert_eq!(plan.game_chip, NVIDIA, "{chip:?}");
+        }
+    }
+
+    #[test]
+    fn with_one_chip_games_are_looked_for_on_it() {
+        let (screens, mut chips) = laptop();
+        chips.truncate(1);
+        let plan = choose(&Settings::default(), &screens, &chips, true, false).unwrap();
+        assert_eq!(plan.game_chip, INTEL);
     }
 
     #[test]
     fn a_desktop_pc_with_one_card_uses_that_card() {
         let (mut screens, chips) = laptop();
         screens[0].chip = NVIDIA;
-        let plan = choose(&Settings::default(), &screens, &chips[1..], true).unwrap();
-        assert_eq!(plan.chip.id, NVIDIA);
+        let plan = choose(&Settings::default(), &screens, &chips[1..], true, true).unwrap();
+        assert_eq!((plan.chip.id, plan.auto_chips), (NVIDIA, None));
     }
 
     #[test]
@@ -230,7 +332,7 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(
-            choose(&settings, &screens, &chips, true)
+            choose(&settings, &screens, &chips, true, false)
                 .unwrap()
                 .screen
                 .device,

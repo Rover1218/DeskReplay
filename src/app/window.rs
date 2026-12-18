@@ -21,7 +21,7 @@ use windows::core::{HSTRING, PWSTR, w};
 
 use super::engine::{Engine, Status};
 use super::tray::{Light, dot};
-use super::ui::{self, Builder, List, send};
+use super::ui::{self, Align, Builder, List, send};
 
 pub const WM_REPORT: u32 = WM_APP + 10;
 /// The "This PC" page.
@@ -105,6 +105,7 @@ pub struct MainWindow {
     folder_text: HWND,
     pub folder: Option<PathBuf>,
     name_app: HWND,
+    folder_game: HWND,
     notify: HWND,
     sound: HWND,
     autostart: HWND,
@@ -258,7 +259,13 @@ impl MainWindow {
             &b,
             (32, PAGE_TOP, WIDTH - 64, list_h),
             ID_LIST,
-            &[("Name", 400), ("Length", 70), ("Size", 80), ("Saved", 150)],
+            &[
+                ("Name", 300, Align::Left),
+                ("Folder", 120, Align::Left),
+                ("Length", 70, Align::Right),
+                ("Size", 80, Align::Right),
+                ("Saved", 150, Align::Right),
+            ],
         );
         let empty = b.label(
             "No clips yet. Press a Save button above, or the save hotkey during a game.",
@@ -400,22 +407,27 @@ impl MainWindow {
             (LABEL_X, row(4) + 8, WIDTH - 2 * LABEL_X - 16, 24),
             ID_SETTING,
         );
+        let folder_game = b.check(
+            "Put each game's clips in a folder named after it, and all others in \"Desktop\"",
+            (LABEL_X, row(4) + 36, WIDTH - 2 * LABEL_X - 16, 24),
+            ID_SETTING,
+        );
         let notify = b.check(
             "Show a notification when a clip is saved",
-            (LABEL_X, row(5), 500, 24),
+            (LABEL_X, row(5) + 24, 500, 24),
             ID_SETTING,
         );
         let sound = b.check(
             "Play a short sound when a clip is saved",
-            (LABEL_X, row(6) - 8, 500, 24),
+            (LABEL_X, row(6) + 12, 500, 24),
             ID_SETTING,
         );
         let autostart = b.check(
             "Start DeskReplay when I sign in to Windows",
-            (LABEL_X, row(7) - 16, 500, 24),
+            (LABEL_X, row(7), 500, 24),
             ID_SETTING,
         );
-        let key_problems = b.label("", (LABEL_X, row(8) - 16, WIDTH - 2 * LABEL_X - 16, 40));
+        let key_problems = b.label("", (LABEL_X, row(8) - 4, WIDTH - 2 * LABEL_X - 16, 40));
         pages[3].extend([
             save_key,
             length_label,
@@ -426,6 +438,7 @@ impl MainWindow {
             change,
             open,
             name_app,
+            folder_game,
             notify,
             sound,
             autostart,
@@ -516,6 +529,7 @@ impl MainWindow {
             folder_text,
             folder: settings.clips_folder.clone(),
             name_app,
+            folder_game,
             notify,
             sound,
             autostart,
@@ -558,21 +572,30 @@ impl MainWindow {
     }
 
     fn chip_choice_names(&self) -> Vec<String> {
-        let game = self
-            .chips
-            .iter()
-            .find(|c| c.game)
-            .map_or("none found", |c| c.name.as_str());
+        let game = self.chips.iter().find(|c| c.game);
         let desktop = self
             .screens
             .iter()
             .find(|s| s.primary)
-            .and_then(|s| self.chips.iter().find(|c| c.id == s.chip))
-            .map_or("none found", |c| c.name.as_str());
+            .and_then(|s| self.chips.iter().find(|c| c.id == s.chip));
+        fn name(chip: Option<&Chip>) -> &str {
+            chip.map_or("none found", |c| c.name.as_str())
+        }
+        let two_chips = matches!((desktop, game), (Some(d), Some(g)) if d.id != g.id);
         vec![
-            "Automatic (recommended)".into(),
-            format!("Desktop chip: {desktop} (lets the game chip sleep, uses more RAM)"),
-            format!("Game chip: {game} (uses the least RAM)"),
+            if two_chips {
+                "Automatic (recommended): desktop chip, game chip while a game runs".into()
+            } else {
+                "Automatic (recommended)".into()
+            },
+            format!(
+                "Desktop chip: {} (saves battery, uses more RAM)",
+                name(desktop)
+            ),
+            format!(
+                "Game chip: {} (uses the least RAM, keeps it awake)",
+                name(game)
+            ),
         ]
     }
 
@@ -702,6 +725,7 @@ impl MainWindow {
         );
         self.folder = s.clips_folder.clone();
         ui::set_checked(self.name_app, s.name_after_app);
+        ui::set_checked(self.folder_game, s.folder_per_game);
         ui::set_checked(self.notify, s.notify);
         ui::set_checked(self.sound, s.save_sound);
         ui::set_checked(self.autostart, s.start_with_windows);
@@ -744,6 +768,7 @@ impl MainWindow {
             mic_volume: ui::slider(self.mic_volume),
             clips_folder: self.folder.clone(),
             name_after_app: ui::checked(self.name_app),
+            folder_per_game: ui::checked(self.folder_game),
             save_hotkey: ui::hotkey(self.save_key),
             pause_hotkey: ui::hotkey(self.pause_key),
             mic_hotkey: ui::hotkey(self.mic_key),
@@ -893,6 +918,7 @@ impl MainWindow {
         for clip in &self.clips {
             self.list.push(&[
                 clip.name.clone(),
+                clip.folder.clone().unwrap_or_default(),
                 clip.seconds.map_or("?".into(), length_text),
                 size_text(clip.bytes),
                 saved_text(clip.modified),
