@@ -24,8 +24,8 @@ use windows::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-    MONITORINFOF_PRIMARY,
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsZoomed, MONITORINFOF_PRIMARY, WS_THICKFRAME,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result};
 
@@ -350,8 +350,12 @@ fn description(path: &str) -> Option<String> {
     }
 }
 
-/// Whether the window covers its whole screen, as games usually do.
+/// Whether the window covers its whole screen, as games usually do. A maximised window does
+/// not count: when the taskbar hides itself, it is just as big.
 pub fn covers_screen(window: HWND) -> bool {
+    if is_maximised(window) {
+        return false;
+    }
     unsafe {
         let mut rect = RECT::default();
         let mut info = MONITORINFO {
@@ -367,6 +371,14 @@ pub fn covers_screen(window: HWND) -> bool {
         let m = info.rcMonitor;
         rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
     }
+}
+
+/// Whether the window is maximised the usual way. It keeps the edges it is resized by then,
+/// which a window in full screen does not have.
+fn is_maximised(window: HWND) -> bool {
+    // SAFETY: both only read about a window, and say no for one that is gone.
+    let (zoomed, style) = unsafe { (IsZoomed(window), GetWindowLongW(window, GWL_STYLE)) };
+    zoomed.as_bool() && style as u32 & WS_THICKFRAME.0 != 0
 }
 
 /// Whether the window is a program in full screen, such as a game or a film.
@@ -779,6 +791,47 @@ pub fn chip_in_name(name: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+
+    /// A window as big as the main screen and `edge` more on each side, which is never shown.
+    fn covers(style: WINDOW_STYLE, edge: i32) -> bool {
+        unsafe {
+            let (width, height) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            let window = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                style,
+                -edge,
+                -edge,
+                width + 2 * edge,
+                height + 2 * edge,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let covers = covers_screen(window);
+            DestroyWindow(window).unwrap();
+            covers
+        }
+    }
+
+    #[test]
+    fn a_maximised_window_is_not_in_full_screen_also_without_a_taskbar() {
+        assert!(covers(WS_POPUP, 0), "a game without a border");
+        assert!(
+            covers(WS_POPUP | WS_MAXIMIZE, 0),
+            "a browser in full screen"
+        );
+        assert!(covers(WS_OVERLAPPEDWINDOW, 9), "as big as a maximised one");
+        assert!(!covers(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, 9));
+    }
 
     #[test]
     fn reads_the_chip_from_a_counter_name() {
