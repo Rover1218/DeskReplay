@@ -199,7 +199,7 @@ fn this_program() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| format!("This program's own path is unknown: {e}"))
 }
 
-fn same_file(a: &Path, b: &Path) -> bool {
+pub fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -253,7 +253,7 @@ fn process_of(window: HWND) -> Option<Owned<HANDLE>> {
     Some(unsafe { Owned::new(process) })
 }
 
-fn program_of(process: HANDLE) -> Option<PathBuf> {
+pub fn program_of(process: HANDLE) -> Option<PathBuf> {
     let mut buffer = [0u16; 1024];
     let mut length = buffer.len() as u32;
     let text = PWSTR(buffer.as_mut_ptr());

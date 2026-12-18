@@ -51,6 +51,18 @@ name and renames it when it is whole. Afterwards the app opens the clip the way 
 player would (`win/verify.rs`) and says so if something is wrong with it. Recording
 goes on all the time.
 
+## After a crash
+
+The app has a watcher (`app/watcher.rs`): the same program once more, started with
+`--watch`, which sleeps until the app ends. It takes about 0.1 MB of RAM. If the app ended
+with one of Windows' fault codes and had not quit, the watcher starts it again in the tray,
+after 1 second, then 10, 60 and 300 if it keeps crashing within ten minutes. After the
+fifth crash in a row it stays off and says so. An app that somebody ended, in Task Manager
+for example, stays off too. The rules are in `comeback.rs`.
+
+A recording that was paused and a microphone that was muted stay so after a crash: the app
+notes both in `running`, the file that also tells that it has not quit.
+
 ## Two graphics chips
 
 On many laptops one chip shows the desktop and another runs the games. **Automatic**
@@ -182,6 +194,5 @@ sound are in a flash-and-beep test.
 ## Not there yet
 
 - A setup file signed with a certificate, so that Windows doesn't warn about it.
-- A helper that starts DeskReplay again after a crash; now the next start reports it.
 - Saving what was left in the buffer after a crash.
 - HDR, HEVC and AV1, more than one screen, separate sound tracks.

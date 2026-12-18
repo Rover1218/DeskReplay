@@ -26,6 +26,7 @@ mod theme;
 mod tray;
 mod ui;
 mod update;
+mod watcher;
 mod when;
 mod window;
 
@@ -35,6 +36,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
+use deskreplay::comeback::Hushed;
 use deskreplay::settings::{Hotkey, Settings};
 use deskreplay::setup::Job;
 use deskreplay::win::{
@@ -197,6 +199,9 @@ pub fn run() -> i32 {
     if args.iter().any(|a| a == update::LOOK) {
         return update::look();
     }
+    if let Some(app) = watcher::to_watch(&args) {
+        return watcher::watch(app);
+    }
     if let Some(program) = portable::to_update(&args) {
         return setup::renew(&program);
     }
@@ -290,7 +295,12 @@ fn run_app(args: &[String]) -> i32 {
         );
         return 1;
     };
-    start_app(host);
+    let after_crash = args.iter().any(|a| a == watcher::AGAIN);
+    start_app(host, after_crash);
+    // After a crash, the one that started this copy goes on watching.
+    if !after_crash && snapshot_dir.is_none() {
+        watcher::begin();
+    }
     if snapshot_dir.is_some() || args.iter().any(|a| a == "--off-screen") {
         // Off screen and without the focus, so a game being played is not disturbed.
         open_window_quietly();
@@ -354,8 +364,11 @@ fn create_host(class_name: PCWSTR) -> Option<HWND> {
     .ok()
 }
 
-fn start_app(host: HWND) {
-    let crashed = system::mark_running();
+/// `after_crash` if it was started again by itself, so that it goes on as the person left it.
+fn start_app(host: HWND, after_crash: bool) {
+    let left = system::marked_running();
+    let hushed = left.filter(|_| after_crash).unwrap_or_default();
+    system::mark_running(hushed);
     let path = settings_path();
     let mut settings = Settings::load(&path);
     settings.start_with_windows = startup::on_for_this_copy();
@@ -363,7 +376,12 @@ fn start_app(host: HWND) {
     let mut tray = Tray::new(host, unsafe { GetSystemMetrics(SM_CXSMICON) });
     let tip = "DeskReplay: starting".to_string();
     tray.add(Light::Paused, &tip);
+    Engine::forget_last_run();
     let mut engine = Engine::new(settings, host);
+    engine.mic_muted.store(hushed.mic, Ordering::Relaxed);
+    if hushed.paused {
+        engine.toggle_pause();
+    }
     engine.start();
     let (updates, updated) = Updates::begin();
     let app = App {
@@ -384,10 +402,9 @@ fn start_app(host: HWND) {
         updates,
     };
     let mut warnings = Vec::new();
-    if crashed {
+    if left.is_some() {
         system::log("the last run did not end properly");
-        warnings
-            .push("DeskReplay closed unexpectedly last time. It is recording again.".to_string());
+        warnings.push(after_crash_words(hushed).to_string());
     }
     warnings.extend(app.keys.problems.iter().cloned());
     if !warnings.is_empty() {
@@ -400,6 +417,14 @@ fn start_app(host: HWND) {
     unsafe { SetTimer(Some(host), TICK, TICK_MS, None) };
     store::come_back_after_updates();
     system::log(concat!("started, version ", env!("CARGO_PKG_VERSION")));
+}
+
+fn after_crash_words(hushed: Hushed) -> &'static str {
+    if hushed.paused {
+        "DeskReplay closed unexpectedly. It runs again, and is still paused."
+    } else {
+        "DeskReplay closed unexpectedly last time. It is recording again."
+    }
 }
 
 fn message_loop() {
@@ -736,6 +761,7 @@ impl App {
     fn toggle_mic(&mut self) {
         let muted = !self.engine.mic_muted.load(Ordering::Relaxed);
         self.engine.mic_muted.store(muted, Ordering::Relaxed);
+        self.note_hushed();
         if self.engine.settings.mic {
             let (symbol, title, text) = if muted {
                 (
@@ -754,8 +780,17 @@ impl App {
         }
     }
 
+    /// Notes what is switched off for now, so it stays off should the app crash.
+    fn note_hushed(&self) {
+        system::mark_running(Hushed {
+            paused: self.engine.is_paused(),
+            mic: self.engine.mic_muted.load(Ordering::Relaxed),
+        });
+    }
+
     fn toggle_pause(&mut self, tell: bool) {
         self.engine.toggle_pause();
+        self.note_hushed();
         if tell {
             let (symbol, title, text) = if self.engine.is_paused() {
                 (
@@ -844,6 +879,8 @@ impl App {
 
     /// Waits for clips being saved, then stops; returns why any of them failed.
     fn quit(&mut self) -> Vec<String> {
+        // First, so that a fault from here on does not start the app again.
+        system::mark_quit();
         // A message shown while quitting runs messages of its own; the timer must not act.
         let _ = unsafe { KillTimer(Some(self.host), TICK) };
         self.updates.stop();
@@ -864,7 +901,6 @@ impl App {
         }
         self.engine.shutdown();
         self.tray.remove();
-        system::mark_quit();
         system::log("quit");
         failed
     }

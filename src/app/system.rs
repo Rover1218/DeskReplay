@@ -4,6 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use deskreplay::comeback::Hushed;
 use deskreplay::library::LocalTime;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -206,13 +207,24 @@ fn running_marker() -> PathBuf {
     app_dir().join(RUNNING_FILE)
 }
 
-/// Marks the app as running; true if the last run ended without quitting properly.
-pub fn mark_running() -> bool {
+/// Marks the app as running, with what the person has switched off for now.
+pub fn mark_running(hushed: Hushed) {
+    let note = hushed.note(std::process::id());
     let marker = running_marker();
-    let crashed = marker.exists();
-    let _ = std::fs::create_dir_all(app_dir());
-    let _ = std::fs::write(&marker, std::process::id().to_string());
-    crashed
+    // Never half written: that would forget a pause.
+    let temporary = marker.with_extension("tmp");
+    let marked = std::fs::create_dir_all(app_dir())
+        .and_then(|()| std::fs::write(&temporary, note))
+        .and_then(|()| std::fs::rename(&temporary, &marker));
+    if let Err(e) = marked {
+        log(&format!("it would not be started again after a crash: {e}"));
+    }
+}
+
+/// The mark of a run that is still going, or that ended without quitting properly.
+pub fn marked_running() -> Option<Hushed> {
+    let note = std::fs::read(running_marker()).ok()?;
+    Some(Hushed::read(&String::from_utf8_lossy(&note)))
 }
 
 pub fn mark_quit() {
@@ -283,6 +295,20 @@ mod tests {
             clips_folder_for(None, videos),
             Path::new(r"C:\Users\Somebody\Videos\DeskReplay")
         );
+    }
+
+    #[test]
+    fn the_mark_of_a_running_app_lasts_until_it_quits() {
+        let hushed = Hushed {
+            paused: true,
+            mic: false,
+        };
+        mark_running(Hushed::default());
+        mark_running(hushed);
+        assert_eq!(marked_running(), Some(hushed));
+
+        mark_quit();
+        assert_eq!(marked_running(), None);
     }
 
     #[test]

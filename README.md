@@ -200,6 +200,10 @@ laptop above, with the NVIDIA chip at work as in a game, the encoder was 11% bus
 it runs slower, so the same work shows as more. A lower frame rate or resolution on the
 Video page brings it down.
 
+**Task Manager shows DeskReplay twice.** The small one, with about 0.1 MB, only waits: if
+DeskReplay ever crashes, for example because the PC ran out of memory, it starts it again
+within seconds. It goes when you quit DeskReplay.
+
 **Is it safe with anti-cheat?** DeskReplay doesn't touch games: it puts nothing
 into them, doesn't read their memory and doesn't hook them. It uses Windows' own
 screen capture. No one but the game's maker can promise more than that.

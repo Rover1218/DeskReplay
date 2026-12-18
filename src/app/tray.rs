@@ -17,6 +17,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR};
 
+use super::system;
+
 /// Sent by the tray icon to the app's window.
 pub const WM_TRAY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
@@ -143,6 +145,11 @@ impl Tray {
 
     /// A notification next to the clock.
     pub fn balloon(&self, title: &str, text: &str, warning: bool) {
+        // Tests show nothing to the person at this PC.
+        if system::test_home().is_some() {
+            system::log(&format!("would say: {title}: {text}"));
+            return;
+        }
         let mut data = self.data();
         data.uFlags = NIF_INFO;
         copy_text(&mut data.szInfoTitle, title);
