@@ -455,6 +455,7 @@ mod tests {
     use std::cell::RefCell;
 
     use deskreplay::update::SIGNED_SAMPLE;
+    use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
     use super::*;
 
@@ -571,13 +572,18 @@ mod tests {
         }
     }
 
-    /// Something else in the place of the helper or the setup, which ends with `code`.
-    fn run(updates: &mut Updates, work: Work, code: u8) -> Option<News> {
-        let child = Command::new("cmd")
+    /// Something else in the place of the helper or the setup, which ends with `code`. Without
+    /// the flag every one opens a terminal window, as this program has no console.
+    fn ends_with(code: u8) -> Child {
+        Command::new("cmd")
             .args(["/c", &format!("exit {code}")])
+            .creation_flags(CREATE_NO_WINDOW.0)
             .spawn()
-            .unwrap();
-        updates.running = Some(Running::new(child, work));
+            .unwrap()
+    }
+
+    fn run(updates: &mut Updates, work: Work, code: u8) -> Option<News> {
+        updates.running = Some(Running::new(ends_with(code), work));
         let until = Instant::now() + Duration::from_secs(20);
         while updates.running.is_some() && Instant::now() < until {
             if let Some(news) = updates.follow() {
@@ -640,8 +646,7 @@ mod tests {
     fn only_one_update_is_put_in_place_at_a_time() {
         let mut updates = Updates::of(PathBuf::new(), OLDER);
         assert!(updates.install().is_err(), "there is none");
-        let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
-        updates.running = Some(Running::new(child, Work::Installing));
+        updates.running = Some(Running::new(ends_with(0), Work::Installing));
         assert_eq!(updates.status(), Status::Installing);
         assert!(updates.install().unwrap_err().contains("already"));
         updates.stop();
