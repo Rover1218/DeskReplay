@@ -3,7 +3,7 @@
 Two things come first:
 
 1. The GitHub page must be public, because the Store asks for the address of the
-   privacy page there.
+   privacy page there. It is, since 18 December 2026.
 2. In Partner Center, **Apps and games, New product, MSIX or PWA app**, reserve the
    name **DeskReplay**. Then open **Product identity** and compare it with `Identity`
    in [AppxManifest.xml](AppxManifest.xml): the name must be `Rover1218.DeskReplay`
@@ -28,7 +28,10 @@ Set **Base price** to **Free**, and leave everything else as it is.
 - **Support contact**: https://github.com/Rover1218/DeskReplay/issues
 - **Product declarations**: untick "Windows can include this product's data in
   automatic backups to OneDrive". The replay of the screen belongs on the PC only.
+  Untick "record and broadcast clips of this product" too: it is for games only.
   Leave the others as they are.
+- **System requirements**: only **Graphics**, under Minimum:
+  `Graphics chip with a hardware H.264 encoder`
 
 ## Age ratings
 
