@@ -215,8 +215,9 @@ feature, and see [CONTRIBUTING.md](CONTRIBUTING.md) first.
 ## Licence
 
 [MIT](LICENSE). The noise reduction is RNNoise, by way of
-[nnnoiseless](https://github.com/jneem/nnnoiseless); its licence and those of the
-other libraries are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+[nnnoiseless](https://github.com/jneem/nnnoiseless), and parts of the encoders are based
+on [SlimFrames](https://github.com/AgentNoobff/SlimFrames). Their licences and those of
+the other libraries are in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
 
 DeskReplay isn't made by or connected with Microsoft, NVIDIA, Intel or AMD. The
 pictures here show the app itself with made-up clips; the race is a made-up game.

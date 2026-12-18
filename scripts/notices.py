@@ -1,5 +1,5 @@
-"""Writes THIRD-PARTY-NOTICES.txt: the licence of every library inside the program file, as
-those licences ask. Run it after changing what Cargo.toml depends on.
+"""Writes THIRD-PARTY-NOTICES.txt: the licence of every library inside the program file, and of
+every project whose code a part of it is based on, as those licences ask. Run it after changing what Cargo.toml depends on.
 
     python scripts/notices.py           writes the file
     python scripts/notices.py --check   only says whether it is up to date
@@ -21,14 +21,18 @@ WANTED = ("LICENSE-MIT", "LICENSE", "COPYING")
 INTRO = """DeskReplay is under the MIT licence; its text is in the file LICENSE, and at
 https://github.com/Rover1218/DeskReplay
 
-The program file also contains the libraries below. Thanks to the people who
-made them. Where a library can be had under one of several licences, the one
-printed here was taken.
+The program file also contains the libraries below, and parts of it are based on
+code of the projects named here. Thanks to the people who made them. Where a
+library can be had under one of several licences, the one printed here was taken.
 """
 
-# Not a package, so Cargo does not list it.
-RUST = ("The Rust standard library", "https://www.rust-lang.org",
-        "Copyright (c) The Rust Project Contributors")
+# Not packages, so Cargo does not list them. All are under the MIT licence.
+BORROWED = [
+    ("The Rust standard library", "https://www.rust-lang.org",
+     "Copyright (c) The Rust Project Contributors"),
+    ("SlimFrames (parts of the encoders and of the picture converter)",
+     "https://github.com/AgentNoobff/SlimFrames", "Copyright (c) 2026 AgentNoobff"),
+]
 
 
 def metadata():
@@ -68,6 +72,15 @@ def licence(package):
     raise SystemExit(f"{package['name']} has no licence file this script knows")
 
 
+def check_credits():
+    """Whoever is credited in the code must be in the notices too."""
+    known = {line for _, _, line in BORROWED}
+    for file in sorted((ROOT / "src").rglob("*.rs")):
+        for line in re.findall(r"Copyright \(c\)[^).]*", file.read_text(encoding="utf-8")):
+            if line.strip() not in known:
+                raise SystemExit(f"{file.relative_to(ROOT)} credits '{line}': add it to BORROWED")
+
+
 def tidy(text):
     lines = [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
@@ -81,16 +94,16 @@ def notices():
         by_text.setdefault(tidy(licence(package)), []).append((title, package["repository"]))
     permission = next(t[t.index("Permission is hereby granted"):] for t in by_text
                       if "Permission is hereby granted" in t)
-    name, address, copyright_line = RUST
+    borrowed = [(f"{line}\n\n{permission}", [(name, address)]) for name, address, line in BORROWED]
     parts = [INTRO.strip()]
-    for text, users in [(f"{copyright_line}\n\n{permission}", [(name, address)]),
-                        *by_text.items()]:
+    for text, users in [*borrowed, *by_text.items()]:
         heading = "\n".join(f"{title}  {address or ''}".rstrip() for title, address in users)
         parts.append(f"{LINE}\n{heading}\n{LINE}\n\n{text}")
     return "\n\n".join(parts) + "\n"
 
 
 def main():
+    check_credits()
     text = notices()
     if "--check" not in sys.argv:
         OUT.write_text(text, encoding="utf-8", newline="\n")

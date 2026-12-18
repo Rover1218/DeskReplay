@@ -1,15 +1,45 @@
 DeskReplay is under the MIT licence; its text is in the file LICENSE, and at
 https://github.com/Rover1218/DeskReplay
 
-The program file also contains the libraries below. Thanks to the people who
-made them. Where a library can be had under one of several licences, the one
-printed here was taken.
+The program file also contains the libraries below, and parts of it are based on
+code of the projects named here. Thanks to the people who made them. Where a
+library can be had under one of several licences, the one printed here was taken.
 
 ==============================================================================
 The Rust standard library  https://www.rust-lang.org
 ==============================================================================
 
 Copyright (c) The Rust Project Contributors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+==============================================================================
+SlimFrames (parts of the encoders and of the picture converter)  https://github.com/AgentNoobff/SlimFrames
+==============================================================================
+
+Copyright (c) 2026 AgentNoobff
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
