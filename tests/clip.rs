@@ -214,7 +214,7 @@ mod joined {
     fn a_clip_joins_the_recordings_from_both_chips() {
         let (dir, intel, nvidia) = switched("join", FORMAT);
         let out = dir.0.join("clip.mp4");
-        let saved = save_joined(&[intel.files(), nvidia.files()], LAST_29_5, &out).unwrap();
+        let saved = save_joined(&[intel.files(), nvidia.files()], LAST_29_5, None, &out).unwrap();
         // Picture times are rounded down to whole ticks.
         assert_eq!(saved.start, 10 * S);
         assert!(40 * S - saved.end <= 1, "{}", saved.end);
@@ -235,7 +235,7 @@ mod joined {
     fn every_keyframe_of_a_joined_clip_carries_its_chips_settings() {
         let (dir, intel, nvidia) = switched("settings", FORMAT);
         let out = dir.0.join("clip.mp4");
-        let saved = save_joined(&[intel.files(), nvidia.files()], LAST_29_5, &out).unwrap();
+        let saved = save_joined(&[intel.files(), nvidia.files()], LAST_29_5, None, &out).unwrap();
         assert_eq!(saved.start, 10 * S);
         let bytes = std::fs::read(&out).unwrap();
         // Intel keyframes at 10..=19 s, plus the copy in the header.
@@ -248,7 +248,7 @@ mod joined {
     fn a_clip_from_one_chip_only_keeps_its_settings_in_the_header() {
         let (dir, intel, nvidia) = switched("one", FORMAT);
         let out = dir.0.join("clip.mp4");
-        let saved = save_joined(&[intel.files(), nvidia.files()], 10 * S, &out).unwrap();
+        let saved = save_joined(&[intel.files(), nvidia.files()], 10 * S, None, &out).unwrap();
         assert_eq!(saved.start, 59 * S / 2);
         let bytes = std::fs::read(&out).unwrap();
         assert_eq!(count(&bytes, NVIDIA_SPS), 1);
@@ -259,7 +259,7 @@ mod joined {
     fn sound_carries_on_across_the_switch_without_a_gap_or_overlap() {
         let (dir, intel, nvidia) = switched("sound", FORMAT);
         let out = dir.0.join("clip.mp4");
-        let saved = save_joined(&[intel.files(), nvidia.files()], 30 * S, &out).unwrap();
+        let saved = save_joined(&[intel.files(), nvidia.files()], 30 * S, None, &out).unwrap();
         let bytes = std::fs::read(&out).unwrap();
         let sounds = count(&bytes, b"sint") + count(&bytes, b"snvd");
         // One sound packet per 1024 samples from the cut to the end, give or take one.
@@ -290,7 +290,7 @@ mod joined {
         };
         let (dir, intel, nvidia) = switched("size", small);
         let out = dir.0.join("clip.mp4");
-        let saved = save_joined(&[intel.files(), nvidia.files()], 30 * S, &out).unwrap();
+        let saved = save_joined(&[intel.files(), nvidia.files()], 30 * S, None, &out).unwrap();
         assert_eq!(saved.start, 39 * S / 2);
         assert_eq!(count(&std::fs::read(&out).unwrap(), b"int0"), 0);
     }
@@ -301,8 +301,59 @@ mod joined {
         let intel = record(&dir.0.join("intel"), &INTEL, FORMAT, (0, 20 * S), 0);
         let empty = BufferWriter::create(&dir.0.join("nvidia"), FORMAT, 300 * S).unwrap();
         let out = dir.0.join("clip.mp4");
-        let saved = save_joined(&[intel.files(), empty.files()], 30 * S, &out).unwrap();
+        let saved = save_joined(&[intel.files(), empty.files()], 30 * S, None, &out).unwrap();
         assert_eq!(saved.start, 0);
         assert!(20 * S - saved.end <= 1, "{}", saved.end);
     }
+
+    #[test]
+    fn a_second_clip_starts_where_the_first_one_ended() {
+        let (dir, intel, nvidia) = switched("second", FORMAT);
+        let out = dir.0.join("clip.mp4");
+        let stretches = [intel.files(), nvidia.files()];
+        // The first clip ended at 25.2 s; the keyframe before that is at 24.5 s.
+        let after = Some(252 * S / 10);
+        let saved = save_joined(&stretches, 30 * S, after, &out).unwrap();
+        assert_eq!(saved.start, 49 * S / 2);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(count(&bytes, b"nvd001469"), 0, "already in the first clip");
+        assert_eq!(count(&bytes, b"nvd002399"), 1, "newest picture");
+    }
+
+    #[test]
+    fn a_second_clip_still_goes_back_over_a_move_to_the_other_chip() {
+        let (dir, intel, nvidia) = switched("secondjoin", FORMAT);
+        let out = dir.0.join("clip.mp4");
+        let stretches = [intel.files(), nvidia.files()];
+        let saved = save_joined(&stretches, 30 * S, Some(15 * S), &out).unwrap();
+        assert_eq!(saved.start, 15 * S);
+    }
+
+    #[test]
+    fn long_after_the_last_clip_a_clip_has_its_full_length() {
+        let (dir, intel, nvidia) = switched("longago", FORMAT);
+        let out = dir.0.join("clip.mp4");
+        let stretches = [intel.files(), nvidia.files()];
+        let saved = save_joined(&stretches, 10 * S, Some(5 * S), &out).unwrap();
+        assert_eq!(saved.start, 59 * S / 2);
+    }
+}
+
+#[test]
+fn right_after_a_clip_there_is_nothing_new_to_save() {
+    use deskreplay::clip::has_news;
+    assert!(has_news(None, 0), "no clip yet");
+    assert!(!has_news(Some(60 * S), 60 * S));
+    assert!(!has_news(Some(60 * S), 61 * S));
+    assert!(has_news(Some(60 * S), 62 * S));
+}
+
+#[test]
+fn the_part_of_a_failed_clip_can_be_saved_again() {
+    use deskreplay::clip::after_failure;
+    assert_eq!(after_failure(Some(100), None), None, "the first clip");
+    assert_eq!(after_failure(Some(200), Some(100)), Some(100));
+    // The one before the last failed while the last was already being saved.
+    assert_eq!(after_failure(Some(300), Some(100)), Some(100));
+    assert_eq!(after_failure(None, Some(100)), None, "a new recording");
 }

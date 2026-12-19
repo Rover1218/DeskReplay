@@ -59,6 +59,7 @@ pub const RECORD: char = '\u{E7C8}';
 pub const MIC: char = '\u{E720}';
 pub const MIC_OFF: char = '\u{F781}';
 pub const UPDATE: char = '\u{E896}';
+pub const DONE: char = '\u{E73E}';
 const WARNING: char = '\u{E7BA}';
 
 pub enum Face {

@@ -809,7 +809,8 @@ impl App {
         }
     }
 
-    /// Saves the whole replay: the desktop and games keep and save the same length.
+    /// Saves the replay since the last clip: the desktop and games keep and save the same
+    /// length.
     fn save_replay(&mut self) {
         let seconds = self.engine.settings.replay_seconds();
         self.save(seconds);
@@ -819,8 +820,14 @@ impl App {
         // Looked up afresh: a game may have gone full screen since it came to the front.
         self.note_foreground(true);
         let front = self.last_app.1.as_ref().map(|app| self.engine.front(app));
-        if let Err(why) = self.engine.save(seconds, front) {
-            self.alert("Clip not saved", &why);
+        match self.engine.save(seconds, front) {
+            Ok(()) => {}
+            Err(engine::NotSaved::NothingNew) => self.badge(badge::Message::new(
+                badge::Face::Symbol(badge::DONE),
+                "Already saved",
+                "Nothing new since your last clip.",
+            )),
+            Err(engine::NotSaved::Failed(why)) => self.alert("Clip not saved", &why),
         }
     }
 
@@ -1088,6 +1095,14 @@ fn look_or_update() {
     });
     if ready == Some(true) {
         install_update();
+    }
+}
+
+/// The maker's videos, in the browser.
+fn open_channel() {
+    if !system::open_page(window::YOUTUBE) {
+        let text = format!("{} could not be opened.", window::YOUTUBE);
+        ui::tell(MAIN.get(), "DeskReplay", &text);
     }
 }
 
@@ -1464,6 +1479,7 @@ fn on_command(id: i32) {
             });
         }
         ID_QUIT => quit(),
+        ID_YOUTUBE => open_channel(),
         ID_LOOK => look_or_update(),
         ID_UPDATE => install_update(),
         ID_SETTING => settings_changed(),

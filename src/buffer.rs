@@ -123,6 +123,11 @@ impl BufferWriter {
         self.segments.iter().map(|s| s.path.clone()).collect()
     }
 
+    /// Where the newest picture ends.
+    pub fn end(&self) -> Option<i64> {
+        self.segments.back().map(|s| s.end)
+    }
+
     /// Bytes written since the start, for measuring disk use.
     pub fn bytes_written(&self) -> u64 {
         self.bytes

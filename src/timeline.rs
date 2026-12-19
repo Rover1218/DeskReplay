@@ -43,6 +43,12 @@ impl Timeline {
         self.stretches.clear();
     }
 
+    /// Puts back what was taken away, from just before what is here now.
+    pub fn put_before(&mut self, mut older: Timeline) {
+        older.stretches.append(&mut self.stretches);
+        *self = older;
+    }
+
     /// `front` was in front for `time`. Only the newest `keep` is remembered.
     pub fn add(&mut self, front: Option<Front>, time: Duration, keep: Duration) {
         let (name, game) = (front.map(|f| f.name), front.is_some_and(|f| f.game));
@@ -220,6 +226,13 @@ mod tests {
         let mut timeline = timeline(&[(VALORANT, 100), (DISCORD, 19)]);
         timeline.add(DISCORD, Duration::from_secs(1), Duration::from_secs(20));
         assert_eq!(timeline.main_game(), None);
+    }
+
+    #[test]
+    fn what_a_failed_clip_showed_counts_again() {
+        let mut now = timeline(&[(DISCORD, 5)]);
+        now.put_before(timeline(&[(VALORANT, 60)]));
+        assert_eq!(now.subject(DISCORD), VALORANT);
     }
 
     #[test]

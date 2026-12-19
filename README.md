@@ -84,6 +84,9 @@ Press **Ctrl+Shift+F10**. A small badge with a picture from the clip comes in at
 the top right, and goes by itself. Your game stays in front, and the badge isn't
 in any clip.
 
+Press it again and the new clip starts where the last one ended, so the same
+moment isn't saved twice.
+
 | Keys | What they do |
 |---|---|
 | Ctrl+Shift+F10 | Save the last 2 minutes (1 to 20, as you choose) |

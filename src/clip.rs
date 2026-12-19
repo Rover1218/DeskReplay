@@ -40,6 +40,23 @@ impl From<io::Error> for SaveError {
     }
 }
 
+/// With less than this recorded since the last clip there is nothing worth another one: the
+/// hotkey was pressed twice, or nothing is recorded now.
+const LEAST_NEW: i64 = 2 * TICKS_PER_SECOND;
+
+/// Whether a recording that reaches `end` has enough in it that the last clip, which ended
+/// at `after`, does not.
+pub fn has_news(after: Option<i64>, end: i64) -> bool {
+    after.is_none_or(|after| end - after >= LEAST_NEW)
+}
+
+/// Where the last clip counts as having ended after one failed: the clip before the failed
+/// one ended at `before`. Clips saved since are then saved once more, which is better than
+/// losing the part that failed.
+pub fn after_failure(saved_until: Option<i64>, before: Option<i64>) -> Option<i64> {
+    Some(saved_until?.min(before?))
+}
+
 /// The recorded time a clip covers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Saved {
@@ -50,19 +67,27 @@ pub struct Saved {
 /// Saves the last `ticks` of one stretch of recording as `out`. The clip starts at a
 /// keyframe, so it can be up to a second longer.
 pub fn save_last(files: &[PathBuf], ticks: i64, out: &Path) -> Result<Saved, SaveError> {
-    save_joined(&[files.to_vec()], ticks, out)
+    save_joined(&[files.to_vec()], ticks, None, out)
 }
 
 /// Like [`save_last`], over stretches recorded one after another, oldest first, such as
 /// before and after recording moved to the other graphics chip. Each stretch is used until
 /// the first keyframe of the next one. A stretch with another picture size than the newest
 /// is left out, with everything before it.
-pub fn save_joined(stretches: &[Vec<PathBuf>], ticks: i64, out: &Path) -> Result<Saved, SaveError> {
+///
+/// Nothing from before `after`, where the last clip ended, is saved again, but for the part
+/// of a second back to the keyframe there.
+pub fn save_joined(
+    stretches: &[Vec<PathBuf>],
+    ticks: i64,
+    after: Option<i64>,
+    out: &Path,
+) -> Result<Saved, SaveError> {
     if out.exists() {
         return Err(SaveError::Exists(out.into()));
     }
     let parts = open_parts(stretches)?;
-    let cut = choose(&parts, ticks).ok_or(SaveError::Empty)?;
+    let cut = choose(&parts, ticks, after).ok_or(SaveError::Empty)?;
 
     let part = out.with_extension("part");
     let result = export(parts, cut, &part);
@@ -133,7 +158,7 @@ fn open_parts(stretches: &[Vec<PathBuf>]) -> io::Result<Vec<Part>> {
     Ok(parts)
 }
 
-fn choose(parts: &[Part], ticks: i64) -> Option<Saved> {
+fn choose(parts: &[Part], ticks: i64, after: Option<i64>) -> Option<Saved> {
     let end = parts
         .iter()
         .flat_map(|p| {
@@ -150,8 +175,9 @@ fn choose(parts: &[Part], ticks: i64) -> Option<Saved> {
                 .filter(|k| p.holds(*k))
         })
     };
+    let wanted = after.map_or(end - ticks, |after| after.max(end - ticks));
     let start = keys()
-        .filter(|k| *k <= end - ticks)
+        .filter(|k| *k <= wanted)
         .max()
         .or_else(|| keys().min())?;
     Some(Saved { start, end })

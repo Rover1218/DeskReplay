@@ -102,3 +102,13 @@ fn nothing_is_stored_before_the_first_keyframe() {
     w.push(&late).unwrap();
     assert!(w.files().is_empty());
 }
+
+#[test]
+fn the_buffer_knows_where_its_newest_picture_ends() {
+    let dir = TempDir::new("end");
+    let empty = BufferWriter::create(&dir.0.join("empty"), FORMAT, 300 * S).unwrap();
+    assert_eq!(empty.end(), None);
+    let w = record(&dir.0.join("full"), 7 * S, 25, 300 * S);
+    let end = w.end().unwrap();
+    assert!((32 * S - 1..=32 * S).contains(&end), "{end}");
+}

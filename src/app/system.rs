@@ -114,16 +114,16 @@ const SHELL_OK_ABOVE: isize = 32;
 
 /// Opens a file or folder the way double-clicking it would; false if Windows could not.
 pub fn open(path: &Path) -> bool {
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            &HSTRING::from(path),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
+    shell_open(&HSTRING::from(path))
+}
+
+/// Opens a web page in the person's browser; false if Windows could not.
+pub fn open_page(address: &str) -> bool {
+    shell_open(&HSTRING::from(address))
+}
+
+fn shell_open(what: &HSTRING) -> bool {
+    let result = unsafe { ShellExecuteW(None, w!("open"), what, None, None, SW_SHOWNORMAL) };
     result.0 as isize > SHELL_OK_ABOVE
 }
 

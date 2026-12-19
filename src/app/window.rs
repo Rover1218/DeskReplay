@@ -69,8 +69,13 @@ pub const ID_QUIT: i32 = 1602;
 /// Looks for a newer version, or puts the one that is ready in place.
 pub const ID_LOOK: i32 = 1650;
 pub const ID_UPDATE: i32 = 1651;
+/// Opens the maker's channel.
+pub const ID_YOUTUBE: i32 = 1660;
 /// Any setting control; changes to it offer Apply.
 pub const ID_SETTING: i32 = 1700;
+
+/// The maker's channel.
+pub const YOUTUBE: &str = "https://www.youtube.com/@Rover_Op";
 
 const COMBO_W: i32 = 300;
 const TOGGLE_W: i32 = 110;
@@ -622,12 +627,16 @@ fn create_about(b: &Builder, from_store: bool) -> (Option<Updating>, Page, Vec<H
         concat!("DeskReplay ", env!("CARGO_PKG_VERSION"))
     };
     let mut stack = Stack::new();
-    stack.card(None, &[(version, &licence)]);
+    let channel = YOUTUBE.trim_start_matches("https://www.");
+    stack.card(None, &[(version, &licence), ("Videos", channel)]);
+    let (x, middle) = stack.control(1, 112);
+    let place = (x, middle - 16, 112, 32);
+    let youtube = b.owner(Kind::Standard, "YouTube", place, ID_YOUTUBE, None);
     if from_store {
         let note = "They come from the Microsoft Store by themselves.";
         stack.card(None, &[("Updates", note)]);
         let footer = stack.footer(SENDS_NOTHING, 40);
-        return (None, stack.page("About", Some(footer)), Vec::new());
+        return (None, stack.page("About", Some(footer)), vec![youtube]);
     }
     let switch_note = "Every hour, on GitHub. You say when to install one.";
     stack.card(
@@ -645,7 +654,7 @@ fn create_about(b: &Builder, from_store: bool) -> (Option<Updating>, Page, Vec<H
     );
     let updating = Updating { by_itself, look };
     let page = stack.page("About", Some(footer));
-    (Some(updating), page, vec![by_itself, look])
+    (Some(updating), page, vec![youtube, by_itself, look])
 }
 
 const SENDS_NOTHING: &str = "DeskReplay sends nothing about you, your PC or your clips.";
@@ -966,7 +975,7 @@ impl MainWindow {
         scene::set_row(QUALITY_ROW, Some(&quality), None);
         let disk = bits / 8 * u64::from(s.replay_seconds());
         let length = format!(
-            "For the desktop and games alike. About {} of disk, never RAM.",
+            "A new clip starts where the last one ended. About {} of disk.",
             size_text(disk)
         );
         scene::set_row(LENGTH_ROW, Some(&length), None);

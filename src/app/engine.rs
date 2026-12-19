@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use deskreplay::auto::{GameWatch, InFront, is_game};
-use deskreplay::clip::{SaveError, save_joined};
+use deskreplay::clip::{SaveError, after_failure, has_news, save_joined};
 use deskreplay::library::{clip_name, folder_name, unique_path};
 use deskreplay::mixer::Volumes;
 use deskreplay::packet::TICKS_PER_SECOND;
@@ -160,6 +160,29 @@ impl Leftover {
     }
 }
 
+/// A clip being saved in the background.
+struct Saving {
+    path: PathBuf,
+    /// Where the clip before it ended.
+    before: Option<i64>,
+    /// What was in front during it.
+    timeline: Timeline,
+}
+
+/// Why no clip is being saved.
+#[derive(Debug)]
+pub enum NotSaved {
+    /// The last clip has everything there is.
+    NothingNew,
+    Failed(String),
+}
+
+impl From<String> for NotSaved {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
 /// What the app should tell the person after an event.
 pub enum Notice {
     Saved(SavedClip),
@@ -183,7 +206,9 @@ pub struct Engine {
     failures: u32,
     paused: bool,
     asleep: bool,
-    saving: Vec<PathBuf>,
+    saving: Vec<Saving>,
+    /// Where the last clip of this recording ended: the next one goes on from there.
+    saved_until: Option<i64>,
     /// `None` until the first check. (`Instant::now() - 30 s` can fail just after boot.)
     disk_checked: Option<Instant>,
     /// Recording from before moves to the other chip, oldest first.
@@ -228,6 +253,7 @@ impl Engine {
             paused: false,
             asleep: false,
             saving: Vec::new(),
+            saved_until: None,
             disk_checked: None,
             earlier: Vec::new(),
             outgoing: None,
@@ -498,7 +524,7 @@ impl Engine {
                 }
                 Event::Started(_, Err(_)) => {}
                 Event::Saved(path, result) => {
-                    self.saving.retain(|p| p != &path);
+                    self.finish_saving(&path, result.is_ok());
                     notices.push(match result {
                         Ok(clip) => {
                             let warning = clip.warning.as_deref().unwrap_or("it plays");
@@ -516,6 +542,18 @@ impl Engine {
         notices
     }
 
+    /// What a clip that failed should have had is free for the next one again.
+    fn finish_saving(&mut self, path: &Path, worked: bool) {
+        let Some(i) = self.saving.iter().position(|s| s.path == path) else {
+            return;
+        };
+        let saving = self.saving.remove(i);
+        if !worked {
+            self.saved_until = after_failure(self.saved_until, saving.before);
+            self.timeline.put_before(saving.timeline);
+        }
+    }
+
     fn started(&mut self, started: Started) {
         clean_buffer(&started.dir);
         log(&format!(
@@ -529,6 +567,7 @@ impl Engine {
         self.plan = Some(started.plan);
         self.last_store = None;
         self.earlier.clear();
+        self.saved_until = None;
         self.timeline.clear();
         self.front_seen = None;
         self.status = Status::Recording;
@@ -743,16 +782,17 @@ impl Engine {
         }
     }
 
-    /// Saves the last `seconds` as a clip in the background. It goes in the folder of the
-    /// game most of the replay shows, or else of `front`, the program in front, if that is a
-    /// game. The same program names the clip if the person wants that.
-    pub fn save(&mut self, seconds: u32, front: Option<Front>) -> Result<(), String> {
+    /// Saves the last `seconds` as a clip in the background, but nothing that the clip before
+    /// has already. It goes in the folder of the game most of it shows, or else of `front`,
+    /// the program in front, if that is a game. The same program names the clip if the person
+    /// wants that.
+    pub fn save(&mut self, seconds: u32, front: Option<Front>) -> Result<(), NotSaved> {
         let current = self
             .running
             .as_ref()
             .map(|r| r.recorder.store.clone())
             .or_else(|| self.last_store.clone())
-            .ok_or("Nothing has been recorded yet.")?;
+            .ok_or_else(|| "Nothing has been recorded yet.".to_string())?;
         // Recording from before a move to the other chip comes first.
         let stores: Vec<Store> = self
             .earlier
@@ -760,6 +800,11 @@ impl Engine {
             .map(|e| e.store.clone())
             .chain(std::iter::once(current))
             .collect();
+        let before = self.saved_until;
+        let until = stores.iter().filter_map(|s| lock(s).end()).max();
+        if until.is_some_and(|until| !has_news(before, until)) {
+            return Err(NotSaved::NothingNew);
+        }
         let subject = self.timeline.subject(front);
         let folder = self.folder_for(subject.filter(|s| s.game).map(|s| s.name));
         std::fs::create_dir_all(&folder)
@@ -769,16 +814,22 @@ impl Engine {
         let mut path = unique_path(&folder, &name);
         // Two saves within the same second must not pick the same name.
         let mut n = 2;
-        while self.saving.contains(&path) {
+        while self.saving.iter().any(|s| s.path == path) {
             path = unique_path(&folder, &name.replace(".mp4", &format!(" ({n}).mp4")));
             n += 1;
         }
-        self.saving.push(path.clone());
+        self.saving.push(Saving {
+            path: path.clone(),
+            before,
+            // The next clip does not show what this one does.
+            timeline: std::mem::take(&mut self.timeline),
+        });
+        self.saved_until = until;
         let (sender, wake) = (self.sender.clone(), self.wake);
         let expect_sound = self.settings.system_sound || self.settings.mic;
         std::thread::spawn(move || {
             use_com();
-            let result = save_clip(&stores, seconds, &path, expect_sound);
+            let result = save_clip(&stores, seconds, before, &path, expect_sound);
             let _ = sender.send(Event::Saved(path, result));
             post(wake);
         });
@@ -914,10 +965,12 @@ fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> StartR
     })
 }
 
-/// Saves from `stores`, stretches of recording one after another, oldest first.
+/// Saves from `stores`, stretches of recording one after another, oldest first; nothing from
+/// before `after`.
 fn save_clip(
     stores: &[Store],
     seconds: u32,
+    after: Option<i64>,
     path: &Path,
     expect_sound: bool,
 ) -> Result<SavedClip, String> {
@@ -934,11 +987,11 @@ fn save_clip(
             })
             .collect()
     };
-    let saved = match save_joined(&stretches()?, ticks, path) {
+    let saved = match save_joined(&stretches()?, ticks, after, path) {
         // The recorder may have been replacing a buffer file at that moment; once more.
         Err(SaveError::Io(_)) => {
             std::thread::sleep(Duration::from_millis(500));
-            save_joined(&stretches()?, ticks, path)
+            save_joined(&stretches()?, ticks, after, path)
         }
         other => other,
     }

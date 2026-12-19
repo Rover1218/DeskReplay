@@ -49,7 +49,10 @@ deletes the buffer, and so does the next start after a crash.
 clip can be up to a second longer, and `mp4.rs` writes the file under a temporary
 name and renames it when it is whole. Afterwards the app opens the clip the way a
 player would (`win/verify.rs`) and says so if something is wrong with it. Recording
-goes on all the time.
+goes on all the time. The app remembers where the last clip ended, and the next one
+starts at the keyframe there, if that is later than the replay length asks for. If
+less than 2 seconds are new, it says "Already saved" instead. If a save fails, its part
+can be saved again.
 
 ## After a crash
 
@@ -85,7 +88,7 @@ to Windows, so they are easy to test.
 ## Which game a clip belongs to
 
 Once a second `timeline.rs` notes the program in front. If games were in front for at
-least half of the replay, the clip goes to the one in front the longest; otherwise to
+least half of the replay since the last clip, the clip goes to the one in front the longest; otherwise to
 the game in front now, if there is one; otherwise to `Desktop`. A program is a game if
 Windows' Game Bar knows it as one, or if it kept the game chip drawing while a game was
 running by the measure above. Apps from the Store (UWP) count as the desktop.
