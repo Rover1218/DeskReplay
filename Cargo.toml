@@ -1,6 +1,6 @@
 [package]
 name = "deskreplay"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 description = "Instant replay for the Windows desktop and games: one hotkey saves the last minutes of your screen and sound"
 authors = ["Rover1218"]
