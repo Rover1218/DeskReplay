@@ -10,11 +10,13 @@
 [![MIT licence](https://img.shields.io/badge/licence-MIT-2f6fde)](LICENSE)
 ![Windows 11](https://img.shields.io/badge/Windows-11-2f6fde)
 
+<a href="https://apps.microsoft.com/detail/9PHH07J7Q86C"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="220" alt="Get it from Microsoft"></a>
+
 ### [Download DeskReplay-Setup.exe](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-Setup.exe)
 
 Rather not install anything? Take [the portable zip](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-portable-x64.zip).
 
-Free and open source. Also on its way to the Microsoft Store.
+Free and open source, in the Microsoft Store and here.
 
 <img src="docs/pictures/film.webp" alt="A race is won, the hotkey is pressed, and a small badge at the top right says the clip is saved. DeskReplay's window lists it. The same then works on the desktop." width="900">
 
@@ -42,6 +44,14 @@ whatever is on the screen.
 
 ## Install
 
+The easiest way is the Microsoft Store: open
+[DeskReplay in the Store](https://apps.microsoft.com/detail/9PHH07J7Q86C) and click **Get**
+or **Install**. It is free there too, Windows shows no warning, and the Store keeps it up to
+date. New versions come out here first and reach the Store once Microsoft has checked them.
+
+Or use the setup file. Pick one of the two: only one copy runs at a time, and each has its
+own settings.
+
 <img src="docs/pictures/setup.png" alt="The setup, asking where to save clips, the resolution, frame rate, quality, microphone and whether to start with Windows" width="460" align="right">
 
 1. [Download DeskReplay-Setup.exe](https://github.com/Rover1218/DeskReplay/releases/latest/download/DeskReplay-Setup.exe)
@@ -52,9 +62,6 @@ whatever is on the screen.
 
 That is all: it records from now on, and starts with Windows unless you switch
 that off. It needs no administrator rights and nothing else on the PC.
-
-The Microsoft Store will have DeskReplay too, also free. Microsoft is checking it, and
-the link comes here once it is live.
 
 DeskReplay needs **Windows 11** (64-bit, Intel or AMD processor) and a graphics
 chip that can make H.264 video, as nearly every PC with Windows 11 has.
