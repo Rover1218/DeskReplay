@@ -89,12 +89,16 @@ Instant replay for your games and desktop. One hotkey saves the last minutes of 
 
 ### What's new in this version
 
-Leave it empty the first time. For 1.0.2, which follows 1.0.0 in the Store:
+Leave it empty the first time. For 1.0.3, which follows 1.0.0 in the Store:
 
 ```text
+Fixed a crash that could stop recording when a game started.
+
 A new clip now starts where the last one ended, so saving twice in a row no longer gives you the same minutes twice.
 
-DeskReplay now starts again by itself if it crashes, so recording doesn't just stop. Paused recording and a muted microphone stay so. What a crash left of the replay is deleted at every start.
+A soft new sound when a clip is saved. You can switch it off in the settings.
+
+If DeskReplay ever crashes, it now starts again by itself. Paused recording and a muted microphone stay so, and what is left of the old replay is deleted at every start.
 ```
 
 ### Product features (one per box)

@@ -5,6 +5,7 @@
 //! and never across a menu, dialog or message box, because those run messages of their own.
 
 mod badge;
+mod chime;
 mod choices;
 mod cliplist;
 mod combo;
@@ -50,7 +51,6 @@ use windows::Win32::Graphics::Gdi::{HDC, RDW_ALLCHILDREN, RDW_INVALIDATE, Redraw
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx,
 };
-use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
@@ -637,7 +637,7 @@ impl App {
 
     fn saved(&mut self, clip: engine::SavedClip) {
         if self.engine.settings.save_sound {
-            let _ = unsafe { MessageBeep(MB_OK) };
+            chime::play();
         }
         let name = clip
             .path
