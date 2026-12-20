@@ -246,7 +246,7 @@ fn drain(
             let time = if has(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0) {
                 clock.time()
             } else {
-                time as i64
+                clock.heard_at(time as i64, now())
             };
             if has(AUDCLNT_BUFFERFLAGS_SILENT.0) || data.is_null() {
                 clock.push(time, &vec![0.0; count], sound);

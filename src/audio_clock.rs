@@ -9,6 +9,9 @@ pub const CHANNELS: usize = 2;
 const GAP: i64 = RATE / 50;
 /// Drift is corrected once its average passes this many samples (1 ms).
 const DRIFT: f64 = 48.0;
+/// A device hands over sound within moments of hearing it. A time further from now than this
+/// (100 ns units) is the device's mistake.
+const FAR_OFF: u64 = TICKS_PER_SECOND as u64;
 
 pub struct AudioClock {
     origin: i64,
@@ -28,6 +31,16 @@ impl AudioClock {
     /// QPC time of the next sample to be returned.
     pub fn time(&self) -> i64 {
         self.origin + self.written * TICKS_PER_SECOND / RATE
+    }
+
+    /// When sound that a device hands over `now` was heard. Devices can be wildly wrong when
+    /// they are being set up again; then the sound goes on where the last one ended.
+    pub fn heard_at(&self, reported: i64, now: i64) -> i64 {
+        if reported.abs_diff(now) > FAR_OFF {
+            self.time()
+        } else {
+            reported
+        }
     }
 
     /// Adds interleaved stereo samples whose first frame was heard at `time`.
@@ -147,6 +160,35 @@ mod tests {
             clock.push(ticks(i * CHUNK) + jitter, &[0.5; 960], &mut out);
         }
         assert_eq!(out.len(), 960_000);
+    }
+
+    /// Seen on a real PC when a game opened the sound devices: the right time plus 2^32
+    /// periods of 10 ms. Filling that gap with silence asked Windows for 1.7 TB of memory.
+    #[test]
+    fn a_time_far_from_now_is_not_believed() {
+        let now = ticks(480_000);
+        let mut clock = AudioClock::new(0);
+        let mut out = Vec::new();
+        clock.fill_to(now, &mut out);
+        let wrapped = now + (1 << 32) * 100_000;
+        for wrong in [wrapped, 2 * now - wrapped, i64::MAX, i64::MIN, 0] {
+            assert_eq!(clock.heard_at(wrong, now), clock.time(), "{wrong}");
+        }
+        clock.push(clock.heard_at(wrapped, now), &[0.5; 960], &mut out);
+        assert_eq!(
+            out.len() / CHANNELS,
+            480_480,
+            "it goes on where the last sound ended"
+        );
+    }
+
+    #[test]
+    fn a_time_near_now_is_believed() {
+        let clock = AudioClock::new(0);
+        let now = ticks(48_000);
+        for right in [now, now - ticks(9_600), now + ticks(480)] {
+            assert_eq!(clock.heard_at(right, now), right);
+        }
     }
 
     #[test]
