@@ -23,11 +23,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow,
-    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LoadCursorW, PostMessageW, RegisterClassExW,
-    SPI_GETCLIENTAREAANIMATION, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes,
-    SetTimer, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GW_HWNDPREV, GetClientRect,
+    GetForegroundWindow, GetWindow, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LWA_ALPHA,
+    LoadCursorW, PostMessageW, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
     WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT, WM_TIMER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -50,6 +51,8 @@ const ENTER: Duration = Duration::from_millis(180);
 const STAY: Duration = Duration::from_millis(4000);
 const LEAVE: Duration = Duration::from_millis(250);
 const FRAME: Duration = Duration::from_millis(10);
+/// So often it looks whether a game went over it.
+const LOOK: Duration = Duration::from_millis(250);
 const TIMER: usize = 1;
 
 /// Symbols of Windows' icon font.
@@ -122,6 +125,10 @@ struct Badge {
     place: (i32, i32),
     since: Instant,
     animated: bool,
+    /// Whether a game may go over it.
+    over_game: bool,
+    /// Whether one did.
+    was_under: bool,
 }
 
 thread_local! {
@@ -156,14 +163,33 @@ pub fn show(host: HWND, message: Message) {
         place,
         since: Instant::now(),
         animated: animations_are_on(),
+        over_game,
+        was_under: false,
     });
     step(window);
     // Once on top of the others, not with every move: a game draws slower while windows over
     // it change places.
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    if let Err(e) = unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) } {
+    if let Err(e) = put_on_top(window) {
         super::system::log(&format!("the badge was not shown: {}", e.message()));
     }
+}
+
+/// Shows the badge on top of all other windows.
+fn put_on_top(window: HWND) -> windows::core::Result<()> {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    // SAFETY: only changes the place of a window, and fails if that is gone.
+    unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) }
+}
+
+/// Whether `window` is somewhere under `other`.
+fn is_under(window: HWND, other: HWND) -> bool {
+    /// Far more than there are on top of other windows.
+    const MOST: usize = 256;
+    // SAFETY: only asks, and copes with a window that is gone.
+    let over = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok();
+    std::iter::successors(over(&window), over)
+        .take(MOST)
+        .any(|w| w == other)
 }
 
 /// For snapshots: the badge far off screen, for a picture of it. It does not ask to be left
@@ -182,6 +208,8 @@ pub fn show_off_screen(message: Message) -> Option<HWND> {
         place,
         since: Instant::now(),
         animated: false,
+        over_game: false,
+        was_under: false,
     });
     unsafe {
         let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
@@ -270,6 +298,11 @@ fn step(window: HWND) {
         let badge = open.as_ref().filter(|b| b.window == window)?;
         let (shown, next) = pose(badge.since.elapsed(), badge.animated)?;
         let aside = (scale(MARGIN, badge.dpi) as f32 * (1.0 - shown)) as i32;
+        let next = if badge.over_game {
+            next.min(LOOK)
+        } else {
+            next
+        };
         Some((shown, next, (badge.place.0 + aside, badge.place.1)))
     });
     let Some((shown, next, (x, y))) = now else {
@@ -284,6 +317,30 @@ fn step(window: HWND) {
         // At least a millisecond more, so the timer never comes just before the change.
         SetTimer(Some(window), TIMER, next.as_millis() as u32 + 1, None);
     }
+    stay_on_top(window);
+}
+
+/// Puts the badge back on top of a game that went over it, as some do a moment later.
+fn stay_on_top(window: HWND) {
+    let is_first = OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        let badge = open
+            .as_mut()
+            .filter(|b| b.window == window && b.over_game)?;
+        // SAFETY: only asks.
+        let front = unsafe { GetForegroundWindow() };
+        // Hidden until its first step, when it has not been put on top yet.
+        let is_shown = unsafe { IsWindowVisible(window) }.as_bool();
+        (is_shown && is_under(window, front))
+            .then(|| !std::mem::replace(&mut badge.was_under, true))
+    });
+    let Some(is_first) = is_first else {
+        return;
+    };
+    if is_first {
+        super::system::log("the game went over the badge");
+    }
+    let _ = put_on_top(window);
 }
 
 fn class() -> PCWSTR {
@@ -507,6 +564,44 @@ mod tests {
         let leaving = pose(ENTER + STAY + ms(125), true).unwrap().0;
         assert!((leaving - 0.5).abs() < 0.01, "{leaving}");
         assert_eq!(pose(ENTER + STAY + LEAVE, true), None);
+    }
+
+    #[test]
+    fn it_knows_when_a_window_went_over_it() {
+        // Neither window is ever shown.
+        let open = || unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("Static"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        // Like `put_on_top`, but without showing it.
+        let put_on_top = |window| unsafe {
+            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).unwrap();
+        };
+        let (overlay, game) = (open(), open());
+
+        put_on_top(game);
+        assert!(is_under(overlay, game));
+
+        put_on_top(overlay);
+        assert!(!is_under(overlay, game));
+
+        for window in [overlay, game] {
+            unsafe { DestroyWindow(window) }.unwrap();
+        }
     }
 
     #[test]

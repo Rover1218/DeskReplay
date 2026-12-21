@@ -289,6 +289,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_this_version_does_not_know_leave_the_others_as_they_are() {
+        // As a test version with statistics over games wrote them.
+        let text = r#"{"fps": 30, "stats": {"on": true, "view": "Advanced"}, "keep_minutes": 3}"#;
+        let settings: Settings = serde_json::from_str(text).unwrap();
+        assert_eq!((settings.fps, settings.keep_minutes), (30, 3));
+    }
+
+    #[test]
     fn defaults_record_1080p60_high_and_keep_a_two_minute_replay() {
         let s = Settings::default();
         assert_eq!(

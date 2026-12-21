@@ -98,6 +98,8 @@ A new clip now starts where the last one ended, so saving twice in a row no long
 
 A soft new sound when a clip is saved. You can switch it off in the settings.
 
+The small "Clip saved" message goes back on top when a game covers it.
+
 If DeskReplay ever crashes, it now starts again by itself. Paused recording and a muted microphone stay so, and what is left of the old replay is deleted at every start.
 ```
 
