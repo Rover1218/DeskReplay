@@ -90,19 +90,25 @@ Instant replay for your games and desktop. One hotkey saves the last minutes of 
 
 ### What's new in this version
 
-Leave it empty the first time. For 1.0.3, which follows 1.0.0 in the Store:
+Leave it empty the first time. For 1.0.4, if 1.0.3 is not in the Store yet:
 
 ```text
+Clips stay on your game: Alt+Tab to a browser or a chat, and only the game is recorded. If the game is minimized, recording waits until you are back.
+
+Alt+Tab no longer deletes the replay of games in full screen.
+
+The badge and the sound now come the moment you press the key.
+
 Fixed a crash that could stop recording when a game started.
 
 A new clip now starts where the last one ended, so saving twice in a row no longer gives you the same minutes twice.
 
 A soft new sound when a clip is saved. You can switch it off in the settings.
 
-The small "Clip saved" message goes back on top when a game covers it.
-
 If DeskReplay ever crashes, it now starts again by itself. Paused recording and a muted microphone stay so, and what is left of the old replay is deleted at every start.
 ```
+
+If 1.0.3 is in the Store already, only the first three.
 
 ### Product features (one per box)
 
