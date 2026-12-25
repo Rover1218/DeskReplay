@@ -303,8 +303,11 @@ fn i64_at(bytes: &[u8], at: usize) -> i64 {
     i64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
 
-const CRC: [u32; 256] = {
-    let mut table = [0; 256];
+/// `CRC[n][byte]` is what `byte` does to the sum with `n` more bytes after it, so eight bytes
+/// can be looked up at once. A clip has hundreds of megabytes to check, while a game needs
+/// the processor.
+const CRC: [[u32; 256]; 8] = {
+    let mut tables = [[0; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let (mut value, mut bit) = (i as u32, 0);
@@ -316,13 +319,49 @@ const CRC: [u32; 256] = {
             };
             bit += 1;
         }
-        table[i] = value;
+        tables[0][i] = value;
         i += 1;
     }
-    table
+    let mut n = 1;
+    while n < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let before = tables[n - 1][i];
+            tables[n][i] = tables[0][(before & 0xFF) as usize] ^ (before >> 8);
+            i += 1;
+        }
+        n += 1;
+    }
+    tables
 };
 
 fn checksum(head: &[u8], data: &[u8]) -> u32 {
-    let step = |sum: u32, byte: &u8| CRC[((sum ^ u32::from(*byte)) & 0xFF) as usize] ^ (sum >> 8);
-    !data.iter().fold(head.iter().fold(!0, step), step)
+    !add_to_sum(add_to_sum(!0, head), data)
+}
+
+fn add_to_sum(sum: u32, bytes: &[u8]) -> u32 {
+    let (eights, rest) = bytes.as_chunks::<8>();
+    let sum = eights.iter().fold(sum, |sum, eight| {
+        let word = u64::from_le_bytes(*eight) ^ u64::from(sum);
+        word.to_le_bytes()
+            .iter()
+            .zip(CRC.iter().rev())
+            .fold(0, |sum, (byte, table)| sum ^ table[usize::from(*byte)])
+    });
+    rest.iter().fold(sum, |sum, byte| {
+        CRC[0][((sum ^ u32::from(*byte)) & 0xFF) as usize] ^ (sum >> 8)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checksum_is_the_usual_crc_32() {
+        assert_eq!(checksum(b"", b"123456789"), 0xCBF4_3926);
+        assert_eq!(checksum(b"1234", b"56789"), 0xCBF4_3926, "in two parts");
+        let text = b"The quick brown fox jumps over the lazy dog";
+        assert_eq!(checksum(text, b""), 0x414F_A339);
+    }
 }

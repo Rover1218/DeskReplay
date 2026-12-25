@@ -8,13 +8,16 @@ const DELIMITER: u8 = 9;
 pub fn split(data: &[u8]) -> Vec<&[u8]> {
     let mut starts = Vec::new();
     let mut i = 0;
-    while i + 3 <= data.len() {
-        if data[i..i + 3] == [0, 0, 1] {
-            starts.push(i);
-            i += 3;
-        } else {
-            i += 1;
-        }
+    while let Some(three) = data.get(i..i + 3) {
+        // Mostly the third byte says that no start code begins at any of the three.
+        i += match three {
+            [_, _, 0] => 1,
+            [0, 0, 1] => {
+                starts.push(i);
+                3
+            }
+            _ => 3,
+        };
     }
     starts
         .iter()
@@ -99,6 +102,39 @@ mod tests {
         0, 0, 0, 1, 9, 0x10, 0, 0, 0, 1, 0x67, 100, 0, 42, 0, 0, 1, 0x68, 1, 2, 3, 0, 0, 1, 0x65,
         7, 8,
     ];
+
+    #[test]
+    fn finds_every_start_code_wherever_it_is() {
+        // Only the bytes that matter, in an order without a pattern.
+        let mut seed = 7u32;
+        let data: Vec<u8> = std::iter::repeat_with(|| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            [0, 0, 0, 1, 1, 2, 9][(seed >> 16) as usize % 7]
+        })
+        .take(10_000)
+        .collect();
+        let pieces = split(&data);
+        let starts = (0..data.len() - 2).filter(|i| data[*i..*i + 3] == [0, 0, 1]);
+        let places: Vec<usize> = pieces
+            .iter()
+            .map(|p| p.as_ptr() as usize - data.as_ptr() as usize - 3)
+            .collect();
+        assert!(places.len() > 200);
+        // Pieces of nothing but padding are left out.
+        let starts: Vec<usize> = starts.collect();
+        assert!(places.iter().all(|p| starts.contains(p)));
+        let empty = |start: &usize| {
+            let next = starts.iter().find(|s| *s > start).copied();
+            data[start + 3..next.unwrap_or(data.len())]
+                .iter()
+                .all(|b| *b == 0)
+        };
+        assert_eq!(
+            places.len(),
+            starts.iter().filter(|s| !empty(s)).count(),
+            "none was missed"
+        );
+    }
 
     #[test]
     fn finds_the_settings_with_both_kinds_of_start_code() {
