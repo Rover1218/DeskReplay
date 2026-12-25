@@ -19,7 +19,7 @@ TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
 PROGRAM = TARGET / "release" / "deskreplay.exe"
 PAGES = ["home", "video", "sound", "hotkeys", "saving", "pc", "about"]
 # The badges that snapshot.rs makes before those of the clips.
-OTHER_BADGES = ["sample", "plain", "paused", "muted", "problem"]
+OTHER_BADGES = ["sample", "plain", "paused", "muted", "problem", "writing"]
 # Made-up clips: folder, minutes ago, seconds, MB.
 CLIPS = [
     ("Night Race", 2, 120, 287),

@@ -30,6 +30,16 @@ pub struct Screen {
     pub chip: i64,
 }
 
+impl Screen {
+    /// Whether recording this screen can go on now that `screens` are there: the refresh rate
+    /// it has now, or none if anything else about it is different.
+    pub fn unchanged_in(&self, screens: &[Screen]) -> Option<u32> {
+        let now = screens.iter().find(|s| s.device == self.device)?;
+        let what = |s: &Self| (s.size, s.primary, s.chip);
+        (what(now) == what(self)).then_some(now.refresh)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
     Wgc,
@@ -162,6 +172,23 @@ pub fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_screen_that_only_shows_more_pictures_a_second_can_go_on() {
+        let (screens, _) = laptop();
+        let screen = &screens[0];
+        assert_eq!(screen.unchanged_in(&screens), Some(144));
+        let now = |change: fn(&mut Screen)| {
+            let mut other = screen.clone();
+            change(&mut other);
+            screen.unchanged_in(&[other])
+        };
+        assert_eq!(now(|s| s.refresh = 60), Some(60));
+        assert_eq!(now(|s| s.size = (1280, 960)), None);
+        assert_eq!(now(|s| s.primary = false), None);
+        assert_eq!(now(|s| s.chip = NVIDIA), None);
+        assert_eq!(screen.unchanged_in(&[]), None, "unplugged");
+    }
 
     const INTEL: i64 = 1;
     const NVIDIA: i64 = 2;

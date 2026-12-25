@@ -161,6 +161,17 @@ impl Gpu {
     }
 }
 
+const BLACK: D3D11_VIDEO_COLOR = D3D11_VIDEO_COLOR {
+    Anonymous: D3D11_VIDEO_COLOR_0 {
+        RGBA: D3D11_VIDEO_COLOR_RGBA {
+            R: 0.0,
+            G: 0.0,
+            B: 0.0,
+            A: 1.0,
+        },
+    },
+};
+
 /// Turns screen pictures (BGRA) into encoder pictures (NV12), resizing if needed.
 /// Based on SlimFrames' `Processor` (MIT, Copyright (c) 2026 AgentNoobff).
 pub struct Converter {
@@ -168,6 +179,33 @@ pub struct Converter {
     context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
+}
+
+/// The biggest area with the shape of `input` in the middle of `output`. A shape that is
+/// nearly the same fills it: a few lines more or less are not worth a black edge.
+fn fit(input: (u32, u32), output: (u32, u32)) -> RECT {
+    /// In percent.
+    const NEARLY: u64 = 2;
+    let (iw, ih) = (u64::from(input.0.max(1)), u64::from(input.1.max(1)));
+    let (ow, oh) = (u64::from(output.0), u64::from(output.1));
+    let (across, down) = (iw * oh, ow * ih);
+    if across.abs_diff(down) * 100 <= down * NEARLY {
+        return whole(output);
+    }
+    // Whole pairs, since two pixels share their colour.
+    let even = |v: u64| (v / 2 * 2) as i32;
+    let (w, h) = if across > down {
+        (even(ow), even(ow * ih / iw))
+    } else {
+        (even(oh * iw / ih), even(oh))
+    };
+    let (left, top) = (even((ow - w as u64) / 2), even((oh - h as u64) / 2));
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
 }
 
 fn whole((w, h): (u32, u32)) -> RECT {
@@ -180,7 +218,17 @@ fn whole((w, h): (u32, u32)) -> RECT {
 }
 
 impl Converter {
+    /// Fills the output, whatever its shape.
     pub fn new(gpu: &Gpu, input: (u32, u32), output: (u32, u32)) -> Result<Self> {
+        Self::with_place(gpu, input, output, whole(output))
+    }
+
+    /// Keeps the shape of the input, with black around it.
+    pub fn fitted(gpu: &Gpu, input: (u32, u32), output: (u32, u32)) -> Result<Self> {
+        Self::with_place(gpu, input, output, fit(input, output))
+    }
+
+    fn with_place(gpu: &Gpu, input: (u32, u32), output: (u32, u32), place: RECT) -> Result<Self> {
         let device: ID3D11VideoDevice = gpu.device.cast()?;
         let context: ID3D11VideoContext = gpu.context.cast()?;
         let rate = DXGI_RATIONAL {
@@ -207,9 +255,10 @@ impl Converter {
             let processor = device.CreateVideoProcessor(&enumerator, 0)?;
             context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&whole(input)));
-            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&whole(output)));
+            context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&place));
             context.VideoProcessorSetStreamColorSpace(&processor, 0, &full_rgb);
             context.VideoProcessorSetOutputColorSpace(&processor, &bt709_limited);
+            context.VideoProcessorSetOutputBackgroundColor(&processor, false, &BLACK);
             Ok(Self {
                 device,
                 context,
@@ -265,5 +314,24 @@ impl Converter {
             ManuallyDrop::drop(&mut stream.pInputSurface);
             result
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edges(input: (u32, u32), output: (u32, u32)) -> (i32, i32, i32, i32) {
+        let r = fit(input, output);
+        (r.left, r.top, r.right, r.bottom)
+    }
+
+    #[test]
+    fn a_window_keeps_its_shape() {
+        let full_hd = (1920, 1080);
+        assert_eq!(edges((3840, 2160), full_hd), (0, 0, 1920, 1080));
+        assert_eq!(edges((1920, 1088), full_hd), (0, 0, 1920, 1080), "nearly");
+        assert_eq!(edges((1280, 960), full_hd), (240, 0, 1680, 1080), "4:3");
+        assert_eq!(edges((2560, 1080), full_hd), (0, 134, 1920, 944), "21:9");
     }
 }

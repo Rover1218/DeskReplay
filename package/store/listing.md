@@ -59,6 +59,7 @@ DeskReplay sits next to the clock and records your screen and sound, always keep
 WHAT IT DOES
 • Saves the last 2 minutes, or 1 to 20 as you choose
 • Records what the PC plays and, if you switch it on, your microphone, with less background noise
+• Stays on your game: Alt+Tab to a chat or browser, and clips still show only the game
 • Shows a small badge with a picture when a clip is saved
 • Sorts clips into a folder for each game, and one for the desktop
 • Records at up to your screen's own resolution, at 30 or 60 FPS

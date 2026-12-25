@@ -3,10 +3,12 @@
 //! capture_test --source synthetic|still|wgc|dda [--seconds 60] [--save 30] [--out clip.mp4]
 //!              [--fps 60] [--mbps 20] [--queued] [--no-sound] [--mic] [--game-gpu]
 //!              [--height 1080] [--quality low|medium|high] [--screen 2560x1440] [--no-clip]
+//!              [--follow WINDOW:PROCESS]
 //!
 //! `--quality` uses the app's own bitrate for that setting in place of `--mbps`. `--screen`
 //! pretends the screen has that size (synthetic pictures only). `--no-clip` only measures:
-//! the recording is deleted and no clip is written.
+//! the recording is deleted and no clip is written. `--follow` stays on a window, given by
+//! its handle and its program's id, the way the app stays on a game.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,6 +17,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use deskreplay::clip::save_last;
+use deskreplay::focus::{Focus, Target};
 use deskreplay::mixer::Volumes;
 use deskreplay::packet::TICKS_PER_SECOND;
 use deskreplay::plan::output_size;
@@ -58,7 +61,19 @@ fn screen_size(text: &str) -> Result<(u32, u32), String> {
         .ok_or(format!("{text} is not a size such as 2560x1440"))
 }
 
+fn game(text: &str) -> Result<Target, String> {
+    text.split_once(':')
+        .and_then(|(window, process)| {
+            Some(Target {
+                window: window.parse().ok()?,
+                process: process.parse().ok()?,
+            })
+        })
+        .ok_or(format!("{text} is not a window and a program"))
+}
+
 fn parse() -> Result<Args, String> {
+    let focus = Focus::default();
     let mut source = SourceKind::Synthetic { still: false };
     let (mut seconds, mut save, mut fps, mut mbps) = (60, 30, 60, 20);
     let (mut low_delay, mut sound, mut mic, mut game_gpu) = (true, true, false, false);
@@ -93,6 +108,7 @@ fn parse() -> Result<Args, String> {
             "--auto" => auto = true,
             "--no-sound" => sound = false,
             "--mic" => mic = true,
+            "--follow" => focus.follow(Some(game(&value()?)?)),
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -125,6 +141,8 @@ fn parse() -> Result<Args, String> {
         show_cursor: true,
         keep: i64::from(save + 20) * TICKS_PER_SECOND,
         dir,
+        focus: Arc::new(focus),
+        driver: 0,
     };
     Ok(Args {
         options,

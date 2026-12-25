@@ -3,7 +3,9 @@
 
 use windows::Graphics::Capture::GraphicsCaptureSession;
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HWND, LPARAM, LUID, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, HWND, LPARAM, LUID, RECT,
+};
 use windows::Win32::Graphics::DXCore::{
     DXCoreCreateAdapterFactory, IDXCoreAdapter, IDXCoreAdapterFactory, IsIntegrated,
 };
@@ -12,20 +14,20 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MONITORINFOEXW, MonitorFromWindow,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
 use windows::Win32::System::Performance::*;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcessId, GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsZoomed, MONITORINFOF_PRIMARY, WS_THICKFRAME,
+    GetWindowThreadProcessId, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, WS_THICKFRAME,
 };
 use windows::core::{BOOL, HSTRING, Interface, PCWSTR, PWSTR, Result};
 
@@ -259,7 +261,23 @@ pub struct App {
     pub fullscreen: bool,
     /// Windows' Game Bar knows it as a game.
     pub listed_game: bool,
+    /// Windows' handle of its window in front.
+    pub window: isize,
+    /// It shows web pages. A video in full screen can pass for a game for a while.
+    pub browser: bool,
 }
+
+const BROWSERS: [&str; 9] = [
+    "chrome",
+    "msedge",
+    "firefox",
+    "opera",
+    "brave",
+    "vivaldi",
+    "arc",
+    "zen",
+    "librewolf",
+];
 
 /// Programs that are the desktop itself rather than something to name a clip after.
 const SHELL: [&str; 6] = [
@@ -288,7 +306,8 @@ pub fn foreground_app() -> Option<App> {
             .file_stem()?
             .to_string_lossy()
             .into_owned();
-        if SHELL.contains(&stem.to_lowercase().as_str()) {
+        let lower = stem.to_lowercase();
+        if SHELL.contains(&lower.as_str()) {
             return None;
         }
         let name = description(&path)
@@ -299,8 +318,43 @@ pub fn foreground_app() -> Option<App> {
             process,
             fullscreen: covers_screen(window),
             listed_game: is_listed(&windows_games(), &path),
+            window: window.0 as isize,
+            browser: BROWSERS.contains(&lower.as_str()),
         })
     }
+}
+
+/// Whether a window is still there for the person, also if it is minimised. A program can
+/// hide its window and live on next to the clock.
+pub fn window_exists(window: isize) -> bool {
+    // SAFETY: only asks, and says no for a window that is gone.
+    unsafe { IsWindowVisible(HWND(window as *mut _)) }.as_bool()
+}
+
+/// Whether the program has not ended yet.
+pub fn is_running(process: u32) -> bool {
+    /// What Windows gives as the exit code of a program that has none yet.
+    const STILL_ACTIVE: u32 = 259;
+    let mut code = 0;
+    // SAFETY: the handle is closed again right away.
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) {
+            Ok(handle) => {
+                let known = GetExitCodeProcess(handle, &mut code);
+                let _ = CloseHandle(handle);
+                known.is_err() || code == STILL_ACTIVE
+            }
+            // One that keeps others from looking at it is there.
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
+/// Whether most of the window is on the screen Windows calls `device`.
+pub fn is_on_screen(window: isize, device: &str) -> bool {
+    // SAFETY: only asks; a window that is gone is on no screen.
+    let on = unsafe { MonitorFromWindow(HWND(window as *mut _), MONITOR_DEFAULTTONULL) };
+    monitor(device).is_some_and(|screen| screen == on)
 }
 
 fn program_path(process: u32) -> Option<String> {

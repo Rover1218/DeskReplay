@@ -18,8 +18,8 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
+    BeginPaint, EndPaint, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITOR_DEFAULTTOPRIMARY,
+    MONITORINFO, MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, PostMessageW, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_SHOWNOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SetTimer,
-    SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    SetWindowDisplayAffinity, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
     WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT, WM_TIMER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -64,8 +64,11 @@ pub const MIC_OFF: char = '\u{F781}';
 pub const UPDATE: char = '\u{E896}';
 pub const DONE: char = '\u{E73E}';
 const WARNING: char = '\u{E7BA}';
+const SAVE: char = '\u{E74E}';
 
 pub enum Face {
+    /// A clip is being saved. Another message takes its place without coming in anew.
+    Saving,
     /// A clip was saved; how its last moment looks, if that is known.
     Clip(Option<Picture>),
     Symbol(char),
@@ -90,6 +93,11 @@ impl Message {
         }
     }
 
+    /// Tells at once that the hotkey worked: writing a clip takes a moment.
+    pub fn saving(name: &str) -> Self {
+        Self::new(Face::Saving, "Saving clip…", name)
+    }
+
     /// Tells of a saved clip, with its last picture if that is known.
     pub fn saved(picture: Option<Picture>, name: &str, seconds: f64, bytes: u64) -> Self {
         Self {
@@ -98,10 +106,15 @@ impl Message {
         }
     }
 
+    /// What screen readers say.
+    fn name(&self) -> String {
+        format!("{}. {}", self.title, self.text)
+    }
+
     fn width(&self) -> i32 {
         match self.face {
             Face::Symbol(_) => NARROW,
-            Face::Clip(_) | Face::Problem => WIDTH,
+            Face::Saving | Face::Clip(_) | Face::Problem => WIDTH,
         }
     }
 
@@ -138,6 +151,9 @@ thread_local! {
 
 /// Shows `message` at the top right of the screen in use, in place of one still there.
 pub fn show(host: HWND, message: Message) {
+    let Some(message) = replace(message) else {
+        return;
+    };
     close();
     let front = unsafe { GetForegroundWindow() };
     let over_game = detect::is_full_screen(front);
@@ -171,6 +187,51 @@ pub fn show(host: HWND, message: Message) {
     // it change places.
     if let Err(e) = put_on_top(window) {
         super::system::log(&format!("the badge was not shown: {}", e.message()));
+    }
+}
+
+/// Puts `message` in the badge that says a clip is being saved. Gives it back if there is
+/// none, or it has another size.
+fn replace(message: Message) -> Option<Message> {
+    let name = HSTRING::from(message.name());
+    let window = OPEN.with(|o| {
+        let mut open = o.borrow_mut();
+        let badge = open
+            .as_mut()
+            .filter(|b| matches!(b.message.face, Face::Saving))
+            .filter(|b| b.message.width() == message.width());
+        let Some(badge) = badge else {
+            return Err(message);
+        };
+        badge.message = message;
+        // It is there as long as a new one, but does not come in again.
+        let shown = badge.since.elapsed();
+        badge.since += shown.saturating_sub(ENTER);
+        Ok(badge.window)
+    });
+    let window = match window {
+        Ok(window) => window,
+        Err(message) => return Some(message),
+    };
+    // SAFETY: the window is this thread's own; a failure leaves the old words for screen
+    // readers.
+    unsafe {
+        let _ = SetWindowTextW(window, &name);
+        let _ = InvalidateRect(Some(window), None, false);
+    }
+    step(window);
+    None
+}
+
+/// Takes away the message that a clip is being saved, when it was not.
+pub fn close_saving() {
+    let is_saving = OPEN.with(|o| {
+        let open = o.borrow();
+        open.as_ref()
+            .is_some_and(|b| matches!(b.message.face, Face::Saving))
+    });
+    if is_saving {
+        close();
     }
 }
 
@@ -364,8 +425,7 @@ fn make(message: &Message, dpi: u32, place: (i32, i32), click_through: bool) -> 
     if click_through {
         style |= WS_EX_TRANSPARENT;
     }
-    // The window's name is what screen readers say.
-    let name = HSTRING::from(format!("{}. {}", message.title, message.text));
+    let name = HSTRING::from(message.name());
     let made = unsafe {
         CreateWindowExW(
             style,
@@ -475,7 +535,7 @@ impl Badge {
                 let (w, h) = PICTURE;
                 canvas.picture(self.area(PADDING, PADDING, w, h), corner, picture);
             }
-            Face::Clip(None) => canvas.rounded(self.tile(), corner, t.accent),
+            Face::Saving | Face::Clip(None) => canvas.rounded(self.tile(), corner, t.accent),
             Face::Symbol(_) => canvas.rounded(self.tile(), corner, t.flyout_hover),
             Face::Problem => canvas.rounded(self.tile(), corner, t.caution_tint),
         }
@@ -516,6 +576,7 @@ impl Badge {
                 title_left += self.px(18);
                 None
             }
+            Face::Saving => Some((SAVE, t.on_accent)),
             Face::Clip(None) => Some((CHECK, t.on_accent)),
             Face::Symbol(symbol) => Some((*symbol, t.text)),
             Face::Problem => Some((WARNING, t.caution_text)),

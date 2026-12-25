@@ -509,11 +509,28 @@ fn light(status: &Status) -> Light {
     }
 }
 
+fn clip_name(path: &Path) -> String {
+    path.file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
 impl App {
+    fn light(&self) -> Light {
+        match self.engine.staying_on() {
+            Some((_, false)) if self.engine.status == Status::Recording => Light::Paused,
+            _ => light(&self.engine.status),
+        }
+    }
+
     fn tray_tip(&self) -> String {
         let keep = self.engine.settings.keep_minutes;
         let state = match &self.engine.status {
-            Status::Recording => format!("recording, keeps the last {keep} min"),
+            Status::Recording => match self.engine.staying_on() {
+                None => format!("recording, keeps the last {keep} min"),
+                Some((_, true)) => format!("recording only the game, the last {keep} min"),
+                Some((_, false)) => "waiting until the game can be seen again".into(),
+            },
             Status::Starting => "starting".into(),
             Status::Paused => "paused".into(),
             Status::Asleep => "paused while the PC sleeps".into(),
@@ -546,7 +563,7 @@ impl App {
     fn refresh(&mut self) {
         let tip = self.tray_tip();
         if tip != self.tip {
-            self.tray.update(light(&self.engine.status), &tip);
+            self.tray.update(self.light(), &tip);
             self.tip = tip;
         }
         if matches!(self.engine.status, Status::Recording) {
@@ -629,6 +646,7 @@ impl App {
     /// Tells that something is wrong, whatever the settings. Windows holds notifications back
     /// while a game is full screen, so then the badge says it as well.
     fn alert(&self, title: &str, text: &str) {
+        badge::close_saving();
         self.tray.balloon(title, text, true);
         if detect::is_full_screen(unsafe { GetForegroundWindow() }) {
             self.show_badge(badge::Message::new(badge::Face::Problem, title, text));
@@ -636,14 +654,7 @@ impl App {
     }
 
     fn saved(&mut self, clip: engine::SavedClip) {
-        if self.engine.settings.save_sound {
-            chime::play();
-        }
-        let name = clip
-            .path
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        let name = clip_name(&clip.path);
         match &clip.warning {
             Some(warning) => self.alert("Clip saved, but check it", &format!("{name}\n{warning}")),
             None => self.badge(badge::Message::saved(
@@ -821,7 +832,13 @@ impl App {
         self.note_foreground(true);
         let front = self.last_app.1.as_ref().map(|app| self.engine.front(app));
         match self.engine.save(seconds, front) {
-            Ok(()) => {}
+            Ok(path) => {
+                // Writing the clip takes a moment, longer while a game works the PC hard.
+                if self.engine.settings.save_sound {
+                    chime::play();
+                }
+                self.badge(badge::Message::saving(&clip_name(&path)));
+            }
             Err(engine::NotSaved::NothingNew) => self.badge(badge::Message::new(
                 badge::Face::Symbol(badge::DONE),
                 "Already saved",
@@ -848,6 +865,7 @@ impl App {
             self.last_app = (process, detect::foreground_app());
         } else if let Some(app) = &mut self.last_app.1 {
             app.fullscreen = detect::covers_screen(window);
+            app.window = window.0 as isize;
         }
         true
     }
@@ -879,7 +897,7 @@ impl App {
         }
         if events & LATER_TASKBAR != 0 {
             let tip = self.tip.clone();
-            self.tray.add(light(&self.engine.status), &tip);
+            self.tray.add(self.light(), &tip);
         }
         self.refresh();
     }

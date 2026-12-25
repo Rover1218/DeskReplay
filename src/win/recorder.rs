@@ -18,19 +18,23 @@ use windows::Win32::System::Threading::{
 
 use super::aac::Aac;
 use super::audio::{self, SoundOptions};
+use super::behind::Behind;
 use super::capture::Source;
 use super::duplication::Duplication;
 use super::encoder::{self, Encoder, Event, Settings};
 use super::gpu::{Converter, Gpu};
 use super::synthetic::Synthetic;
-use super::wgc::Wgc;
+use super::wgc::{Rate, Wgc};
 use super::{AnyThread, FastClock, now, use_com};
 use crate::buffer::{BufferWriter, Format};
+use crate::focus::{Focus, Scene, SoundTrack};
 use crate::h264::SettingsKeeper;
 use crate::pacer::{Grid, Pacer};
-use crate::packet::TICKS_PER_SECOND;
+use crate::packet::{Packet, TICKS_PER_SECOND};
 
 const POLL: Duration = Duration::from_millis(50);
+/// How long the screen's pictures may stay away when they are asked for again.
+const REOPEN_LONGEST: Duration = Duration::from_secs(4);
 /// A still screen gets its last picture repeated this often.
 const REPEAT_AFTER: i64 = TICKS_PER_SECOND;
 /// Slightly under a second, so that a picture that is a little early still counts.
@@ -57,6 +61,10 @@ pub struct Options {
     pub show_cursor: bool,
     pub keep: i64,
     pub dir: PathBuf,
+    /// The game to stay on.
+    pub focus: Arc<Focus>,
+    /// Tells `focus` which recording this is.
+    pub driver: u64,
 }
 
 #[derive(Default)]
@@ -102,6 +110,8 @@ pub struct Recorder {
     pub encoder: String,
     /// What Windows said about the yellow border, when it applies.
     pub border: Arc<Mutex<String>>,
+    /// Set when the screen's pictures have to be asked for again.
+    reopen: Arc<Mutex<Option<ScreenNow>>>,
     /// Keeps the encoder up at 60 FPS.
     _clock: Option<FastClock>,
 }
@@ -145,6 +155,7 @@ impl Recorder {
             counters: Arc::default(),
             encoder: encoder.name.clone(),
             border: Arc::default(),
+            reopen: Arc::default(),
             _clock: FastClock::for_fps(options.fps),
         };
         recorder.listen_to_encoder(events);
@@ -156,6 +167,7 @@ impl Recorder {
             free,
             store,
             counters,
+            focus: options.focus.clone(),
         });
         recorder.run("encoding", false, move || job.into_inner().run());
         let (opened, ready) = sync_channel(1);
@@ -169,6 +181,7 @@ impl Recorder {
             stop: recorder.stop.clone(),
             counters: recorder.counters.clone(),
             border: recorder.border.clone(),
+            reopen: recorder.reopen.clone(),
             options: options.clone(),
             opened,
         });
@@ -192,12 +205,15 @@ impl Recorder {
             }
         }
         if options.sound.any() {
-            let (stop, store, sound) = (
+            let (stop, store, sound, focus) = (
                 recorder.stop.clone(),
                 recorder.store.clone(),
                 options.sound.clone(),
+                options.focus.clone(),
             );
-            recorder.run("sound", true, move || record_sound(&sound, &stop, &store));
+            recorder.run("sound", true, move || {
+                record_sound(&sound, &stop, &store, &focus)
+            });
         }
         Ok(recorder)
     }
@@ -242,6 +258,15 @@ impl Recorder {
         }));
     }
 
+    /// Asks Windows for the screen's pictures again, after it switched the screen over. What
+    /// is recorded already stays.
+    pub fn reopen(&self, monitor: HMONITOR, refresh: u32) {
+        *lock(&self.reopen) = Some(ScreenNow {
+            monitor: AnyThread(monitor),
+            refresh,
+        });
+    }
+
     pub fn errors(&self) -> Vec<String> {
         lock(&self.errors).clone()
     }
@@ -276,15 +301,19 @@ fn record_sound(
     options: &SoundOptions,
     stop: &AtomicBool,
     store: &Store,
+    focus: &Focus,
 ) -> windows::core::Result<()> {
     let origin = now();
     let mut aac = Aac::new(origin)?;
     let mut packets = Vec::new();
+    let mut track = SoundTrack::default();
     audio::run(origin, options, stop, |samples| {
         aac.push(samples, &mut packets)?;
         let mut store = lock(store);
         for packet in packets.drain(..) {
-            store.push(&packet)?;
+            if let Some(time) = focus.sound(&mut track, packet.time, packet.duration) {
+                store.push(&Packet { time, ..packet })?;
+            }
         }
         Ok(())
     })
@@ -297,6 +326,15 @@ struct EncodeJob {
     free: Sender<usize>,
     store: Store,
     counters: Arc<Counters>,
+    focus: Arc<Focus>,
+}
+
+/// What the encoder's pictures need on their way to the disk.
+#[derive(Default)]
+struct Output {
+    settings: SettingsKeeper,
+    /// The time on the tape of the last picture.
+    last: Option<i64>,
 }
 
 impl EncodeJob {
@@ -305,14 +343,14 @@ impl EncodeJob {
         let mut inside = VecDeque::new();
         let mut wanted = 0u32;
         let mut last_key: Option<i64> = None;
-        let mut settings = SettingsKeeper::default();
+        let mut output = Output::default();
         while let Ok(message) = self.inbox.recv() {
             match message {
                 Message::Stop | Message::CaptureEnded => break,
                 Message::Picture { slot, time } => waiting.push_back((slot, time)),
                 Message::Encoder(Event::NeedInput) => wanted += 1,
                 Message::Encoder(Event::HaveOutput) => {
-                    self.store_output(&mut inside, &mut settings)?
+                    self.store_output(&mut inside, &mut output)?
                 }
                 Message::Encoder(Event::Finished | Event::Other) => {}
             }
@@ -336,17 +374,13 @@ impl EncodeJob {
             // It was never given a picture.
             return Ok(());
         }
-        self.finish(&mut inside, &mut settings)
+        self.finish(&mut inside, &mut output)
     }
 
     /// Takes out the pictures still in the encoder and waits until it says it has finished.
     /// NVIDIA's crashed the whole program about one time in five when it was shut down with a
     /// picture inside, and one time in a hundred when only the last picture was waited for.
-    fn finish(
-        &self,
-        inside: &mut VecDeque<(usize, i64)>,
-        settings: &mut SettingsKeeper,
-    ) -> Outcome {
+    fn finish(&self, inside: &mut VecDeque<(usize, i64)>, output: &mut Output) -> Outcome {
         self.encoder
             .no_more()
             .map_err(because("finishing the video"))?;
@@ -354,7 +388,7 @@ impl EncodeJob {
         loop {
             let left = until.saturating_duration_since(Instant::now());
             match self.inbox.recv_timeout(left) {
-                Ok(Message::Encoder(Event::HaveOutput)) => self.store_output(inside, settings)?,
+                Ok(Message::Encoder(Event::HaveOutput)) => self.store_output(inside, output)?,
                 Ok(Message::Encoder(Event::Finished)) => break,
                 Ok(_) => {}
                 Err(_) => return Err("the encoder did not finish in time".into()),
@@ -363,11 +397,7 @@ impl EncodeJob {
         self.encoder.end().map_err(because("finishing the video"))
     }
 
-    fn store_output(
-        &self,
-        inside: &mut VecDeque<(usize, i64)>,
-        settings: &mut SettingsKeeper,
-    ) -> Outcome {
+    fn store_output(&self, inside: &mut VecDeque<(usize, i64)>, output: &mut Output) -> Outcome {
         let Some(mut packet) = self.encoder.pull().map_err(because("receiving video"))? else {
             return Ok(());
         };
@@ -380,8 +410,12 @@ impl EncodeJob {
         }
         self.counters.encoded.fetch_add(1, Ordering::Relaxed);
         if packet.key {
-            packet.data = settings.complete(packet.data, || self.encoder.announced_settings());
+            packet.data = output
+                .settings
+                .complete(packet.data, || self.encoder.announced_settings());
         }
+        packet.time = self.focus.picture(packet.time, output.last);
+        output.last = Some(packet.time);
         lock(&self.store)
             .push(&packet)
             .map_err(because("writing the buffer"))
@@ -399,16 +433,25 @@ struct CaptureJob {
     stop: Arc<AtomicBool>,
     counters: Arc<Counters>,
     border: Arc<Mutex<String>>,
+    reopen: Arc<Mutex<Option<ScreenNow>>>,
     /// Told once whether capture could start.
     opened: SyncSender<Result<(), String>>,
 }
 
 impl CaptureJob {
-    fn open(&self) -> windows::core::Result<Box<dyn Source>> {
+    fn open(&self, screen: &ScreenNow) -> windows::core::Result<Box<dyn Source>> {
         let o = &self.options;
         Ok(match o.source {
             SourceKind::Wgc => {
-                let wgc = Wgc::start(&self.gpu, self.monitor, o.fps, o.refresh, o.show_cursor)?;
+                let wgc = Wgc::of_monitor(
+                    &self.gpu,
+                    screen.monitor.0,
+                    Rate {
+                        fps: o.fps,
+                        refresh: screen.refresh,
+                    },
+                    o.show_cursor,
+                )?;
                 *lock(&self.border) = wgc.border.clone();
                 Box::new(wgc)
             }
@@ -418,7 +461,12 @@ impl CaptureJob {
     }
 
     fn run(self) -> windows::core::Result<()> {
-        let started = self.open().and_then(|source| {
+        let refresh = self.options.refresh;
+        let now_there = ScreenNow {
+            monitor: AnyThread(self.monitor),
+            refresh,
+        };
+        let started = self.open(&now_there).and_then(|source| {
             let converter = Converter::new(&self.gpu, self.gpu.size, self.size)?;
             // Kept so that a still screen can be repeated.
             let latest = self.gpu.nv12(self.size)?;
@@ -427,24 +475,63 @@ impl CaptureJob {
         let _ = self
             .opened
             .send(started.as_ref().map(|_| ()).map_err(|e| e.message()));
-        let (mut source, converter, latest) = started?;
+        let (source, converter, latest) = started?;
+        let mut screen = ScreenSource::new(source, now_there);
+        let rate = Rate {
+            fps: self.options.fps,
+            refresh,
+        };
+        let focus = &self.options.focus;
+        let mut behind = Behind::new(
+            self.gpu.clone(),
+            self.size,
+            rate,
+            focus.clone(),
+            self.options.driver,
+        );
         let mut pacer = Pacer::new(self.options.fps);
         let mut grid = Grid::new(self.options.fps);
         let mut last_time: Option<i64> = None;
         while !self.stop.load(Ordering::Relaxed) {
-            if source.wants_pacing() {
-                sleep_until(pacer.next_due().unwrap_or(0));
-            }
-            let newest = source.poll(POLL)?.filter(|time| is_due(&mut pacer, *time));
-            let time = if let Some(time) = newest {
-                source.take(&mut |picture| converter.convert(picture, &latest))?;
-                self.counters.captured.fetch_add(1, Ordering::Relaxed);
-                time
-            } else if last_time.is_some_and(|last| now() - last >= REPEAT_AFTER) {
-                self.counters.repeated.fetch_add(1, Ordering::Relaxed);
-                now()
+            let time = if behind.is_away() {
+                // What it holds now must never be recorded: it shows the other programs.
+                screen.close();
+                let Some(time) = behind.poll(POLL).filter(|time| is_due(&mut pacer, *time)) else {
+                    continue;
+                };
+                behind.take(&latest)?;
+                self.note_new(Scene::GameBehind, time)
             } else {
-                continue;
+                let Some(source) = screen.get(&self)? else {
+                    continue;
+                };
+                if source.wants_pacing() {
+                    sleep_until(pacer.next_due().unwrap_or(0));
+                }
+                let newest = match source.poll(POLL) {
+                    Ok(newest) => newest.filter(|time| is_due(&mut pacer, *time)),
+                    // Desktop Duplication ends each time Windows switches the screen over.
+                    Err(e) => {
+                        screen.fail(e)?;
+                        continue;
+                    }
+                };
+                // The person may have left the game while this waited for the picture.
+                if newest.is_some() && behind.is_away() {
+                    continue;
+                }
+                if let Some(time) = newest {
+                    source.take(&mut |picture| converter.convert(picture, &latest))?;
+                    screen.works();
+                    self.note_new(Scene::Screen, time)
+                } else if !focus.is_waiting()
+                    && last_time.is_some_and(|last| now() - last >= REPEAT_AFTER)
+                {
+                    self.counters.repeated.fetch_add(1, Ordering::Relaxed);
+                    now()
+                } else {
+                    continue;
+                }
             };
             let time = grid.snap(time);
             if self.send(&latest, time)? {
@@ -452,6 +539,16 @@ impl CaptureJob {
             }
         }
         Ok(())
+    }
+
+    /// Notes that a new picture, from `time`, comes next. Returns its time: the first one
+    /// after a wait may be an old picture that is shown just now.
+    fn note_new(&self, scene: Scene, time: i64) -> i64 {
+        self.counters.captured.fetch_add(1, Ordering::Relaxed);
+        let focus = &self.options.focus;
+        let time = if focus.is_waiting() { now() } else { time };
+        focus.show(self.options.driver, scene, time);
+        time
     }
 
     /// False if the encoder is too far behind to take another picture.
@@ -465,6 +562,67 @@ impl CaptureJob {
             .send(Message::Picture { slot, time })
             .map_err(|_| E_FAIL)?;
         Ok(true)
+    }
+}
+
+/// What has to be known of a screen to get its pictures.
+struct ScreenNow {
+    monitor: AnyThread<HMONITOR>,
+    refresh: u32,
+}
+
+/// The screen's pictures. They are not asked for while another program is in front of the
+/// game, and asked for again when Windows switched the screen over.
+struct ScreenSource {
+    source: Option<Box<dyn Source>>,
+    screen: ScreenNow,
+    /// Since when it gives no pictures.
+    failing: Option<Instant>,
+}
+
+impl ScreenSource {
+    fn new(source: Box<dyn Source>, screen: ScreenNow) -> Self {
+        Self {
+            source: Some(source),
+            screen,
+            failing: None,
+        }
+    }
+
+    fn close(&mut self) {
+        self.source = None;
+        self.failing = None;
+    }
+
+    fn works(&mut self) {
+        self.failing = None;
+    }
+
+    /// Tries again in a moment: a game that comes back to the front may be switching the
+    /// screen over just now. An error once that has gone on for too long.
+    fn fail(&mut self, why: windows::core::Error) -> windows::core::Result<()> {
+        self.source = None;
+        let since = *self.failing.get_or_insert_with(Instant::now);
+        if since.elapsed() > REOPEN_LONGEST {
+            return Err(why);
+        }
+        std::thread::sleep(POLL);
+        Ok(())
+    }
+
+    /// None if it can't be opened yet.
+    fn get(&mut self, job: &CaptureJob) -> windows::core::Result<Option<&mut Box<dyn Source>>> {
+        if let Some(screen) = lock(&job.reopen).take() {
+            self.screen = screen;
+            self.source = None;
+        }
+        if self.source.is_none() {
+            match job.open(&self.screen) {
+                Ok(source) => self.source = Some(source),
+                Err(e) => self.fail(e)?,
+            }
+        }
+        Ok(self.source.as_mut())
     }
 }
 

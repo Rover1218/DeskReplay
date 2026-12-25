@@ -5,6 +5,7 @@ pub mod auto;
 pub mod buffer;
 pub mod clip;
 pub mod comeback;
+pub mod focus;
 pub mod h264;
 pub mod icon;
 pub mod library;

@@ -125,6 +125,7 @@ struct Video {
     fps: HWND,
     quality: HWND,
     cursor: HWND,
+    stay: HWND,
 }
 
 struct Sound {
@@ -415,6 +416,10 @@ fn create_video(b: &Builder, two_chips: bool) -> (Video, Page, Vec<HWND>) {
             ),
             ("Quality", ""),
             ("Mouse pointer", "Shows the pointer in clips."),
+            (
+                "Stay on the game",
+                "Clips go on showing the game after you Alt+Tab out of it.",
+            ),
         ],
     );
     let mut combo = |row: usize| {
@@ -425,6 +430,8 @@ fn create_video(b: &Builder, two_chips: bool) -> (Video, Page, Vec<HWND>) {
         (combo(0), combo(1), combo(2), combo(3), combo(4), combo(5));
     let (x, middle) = stack.control(6, TOGGLE_W);
     let cursor = b.toggle((x, middle, TOGGLE_W), ID_SETTING);
+    let (x, middle) = stack.control(7, TOGGLE_W);
+    let stay = b.toggle((x, middle, TOGGLE_W), ID_SETTING);
     let video = Video {
         screen,
         chip,
@@ -433,8 +440,9 @@ fn create_video(b: &Builder, two_chips: bool) -> (Video, Page, Vec<HWND>) {
         fps,
         quality,
         cursor,
+        stay,
     };
-    let controls = vec![screen, chip, capture, height, fps, quality, cursor];
+    let controls = vec![screen, chip, capture, height, fps, quality, cursor, stay];
     (video, stack.page("Video", None), controls)
 }
 
@@ -909,6 +917,7 @@ impl MainWindow {
         FRAME_RATE.show(v.fps, s.fps);
         QUALITY.show(v.quality, s.quality);
         look::set_on(v.cursor, s.show_cursor);
+        look::set_on(v.stay, s.stay_on_game);
     }
 
     /// Reads the controls into settings, starting from `base` for anything not shown.
@@ -934,6 +943,7 @@ impl MainWindow {
             quality: QUALITY.read(v.quality),
             keep_minutes: KEEP_CHOICES[combo::index(saving.keep).min(KEEP_CHOICES.len() - 1)],
             show_cursor: look::is_on(v.cursor),
+            stay_on_game: look::is_on(v.stay),
             system_sound: look::is_on(sound.system),
             system_volume: ui::slider(sound.system_volume),
             mic: look::is_on(sound.mic),
@@ -1147,8 +1157,13 @@ fn capture_note(capture: CaptureChoice) -> &'static str {
 /// What the state card on Home shows; the screen is named only when there are more.
 fn status_view(engine: &Engine, own: &[Hotkey], name_screen: bool) -> scene::Status {
     let s = &engine.settings;
+    let staying = engine.staying_on();
     let (tone, title) = match &engine.status {
-        Status::Recording => (Tone::Recording, "Recording"),
+        Status::Recording => match staying {
+            None => (Tone::Recording, "Recording"),
+            Some((_, true)) => (Tone::Recording, "Recording only the game"),
+            Some((_, false)) => (Tone::Quiet, "Waiting for the game"),
+        },
         Status::Starting => (Tone::Quiet, "Starting…"),
         Status::Paused => (Tone::Quiet, "Paused"),
         Status::Asleep => (Tone::Quiet, "Paused while the PC sleeps"),
@@ -1160,7 +1175,10 @@ fn status_view(engine: &Engine, own: &[Hotkey], name_screen: bool) -> scene::Sta
         _ => "Getting ready…".into(),
     };
     let mut hint = match engine.status {
-        Status::Recording => save_hint(s, own),
+        Status::Recording => match staying {
+            None => save_hint(s, own),
+            Some((game, can_be_seen)) => staying_hint(game, can_be_seen),
+        },
         Status::Paused if own.contains(&s.pause_hotkey) => format!(
             "{} resumes. Clips can still be saved from before the pause.",
             s.pause_hotkey.text()
@@ -1176,6 +1194,15 @@ fn status_view(engine: &Engine, own: &[Hotkey], name_screen: bool) -> scene::Sta
         title: title.into(),
         detail,
         hint: hint.trim().to_string(),
+    }
+}
+
+/// Why clips don't show what is on the screen now.
+fn staying_hint(game: &str, can_be_seen: bool) -> String {
+    if can_be_seen {
+        format!("Clips stay on {game} while you are in other programs.")
+    } else {
+        format!("{game} can't be seen now. Recording goes on when you are back in it.")
     }
 }
 

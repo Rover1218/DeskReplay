@@ -131,6 +131,8 @@ pub struct Settings {
     /// writes, for the desktop and games alike.
     pub keep_minutes: u32,
     pub show_cursor: bool,
+    /// Clips of a game show only the game, also while another program is in front of it.
+    pub stay_on_game: bool,
     pub system_sound: bool,
     /// Percent, 100 is unchanged.
     pub system_volume: u32,
@@ -175,6 +177,7 @@ impl Default for Settings {
             quality: Quality::High,
             keep_minutes: 2,
             show_cursor: true,
+            stay_on_game: true,
             system_sound: true,
             system_volume: 100,
             mic: false,

@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use deskreplay::auto::{GameWatch, InFront, is_game};
 use deskreplay::clip::{SaveError, after_failure, has_news, save_joined};
+use deskreplay::focus::{Focus, Scene, Target};
 use deskreplay::library::{clip_name, folder_name, unique_path};
 use deskreplay::mixer::Volumes;
 use deskreplay::packet::TICKS_PER_SECOND;
@@ -39,6 +40,8 @@ const STALLED_AFTER: Duration = Duration::from_secs(5);
 /// Recording this long without trouble resets the wait between retries.
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 const LONGEST_RETRY_WAIT: u64 = 60;
+/// How long to wait before starting again when recording broke off while the screens change.
+const SETTLE_AFTER_ERROR: Duration = Duration::from_secs(2);
 /// Extra recording kept beyond the chosen minutes, for the keyframe and sound margins.
 const KEEP_MARGIN: i64 = 20 * TICKS_PER_SECOND;
 /// How often Auto measures whether a game keeps the game chip busy.
@@ -48,6 +51,9 @@ const SWITCH_RETRY: Duration = Duration::from_secs(300);
 /// The recording on the chip being left stops once the new one has its first picture. With
 /// no picture by then, the move is undone (before [`STALLED_AFTER`] would restart it all).
 const HANDOVER_LONGEST: Duration = Duration::from_secs(4);
+/// A game without a window for this long is over, although its program still runs: many open
+/// their window again when they come back to the front.
+const GAME_GONE_AFTER: Duration = Duration::from_secs(10);
 /// A move to the other chip that has not started by then is given up.
 const SWITCH_HUNG: Duration = Duration::from_secs(30);
 
@@ -79,12 +85,15 @@ pub enum Event {
 }
 
 pub struct Started {
+    /// Tells `focus` which recording it is.
+    driver: u64,
     recorder: Recorder,
     plan: Plan,
     dir: PathBuf,
 }
 
 struct Running {
+    driver: u64,
     recorder: Recorder,
     dir: PathBuf,
     started: Instant,
@@ -93,11 +102,12 @@ struct Running {
 }
 
 impl Running {
-    fn new(recorder: Recorder, dir: PathBuf) -> Self {
+    fn new(started: Started) -> Self {
         let now = Instant::now();
         Self {
-            recorder,
-            dir,
+            driver: started.driver,
+            recorder: started.recorder,
+            dir: started.dir,
             started: now,
             encoded: 0,
             progress_at: now,
@@ -169,6 +179,13 @@ struct Saving {
     timeline: Timeline,
 }
 
+/// The game that clips stay on while another program is in front of it.
+struct Game {
+    app: detect::App,
+    /// Since when it has no window.
+    gone: Option<Instant>,
+}
+
 /// Why no clip is being saved.
 #[derive(Debug)]
 pub enum NotSaved {
@@ -232,6 +249,13 @@ pub struct Engine {
     /// Windows' counters could not be read; not tried again before this.
     no_meter_until: Option<Instant>,
     leftovers: Vec<Leftover>,
+    game: Option<Game>,
+    /// Tells the recording which game to stay on.
+    focus: Arc<Focus>,
+    /// When to look at how the screens changed.
+    look_at_screens: Option<Instant>,
+    noted_scene: Scene,
+    ticked: Option<Instant>,
 }
 
 impl Engine {
@@ -267,6 +291,11 @@ impl Engine {
             watched_at: None,
             no_meter_until: None,
             leftovers: Vec::new(),
+            game: None,
+            focus: Arc::default(),
+            look_at_screens: None,
+            noted_scene: Scene::Screen,
+            ticked: None,
         }
     }
 
@@ -300,7 +329,10 @@ impl Engine {
         self.stop_recording();
         self.status = Status::Starting;
         self.retry_at = None;
+        self.look_at_screens = None;
         self.spawn_start(start_recording);
+        // Nothing else is recorded now.
+        self.focus.let_drive(self.generation);
     }
 
     /// Starts recording on the other chip while the current recording goes on; see
@@ -310,18 +342,19 @@ impl Engine {
         self.spawn_start(start_switch);
     }
 
-    fn spawn_start(&mut self, start: fn(&Settings, bool, Arc<AtomicBool>) -> StartResult) {
+    fn spawn_start(&mut self, start: fn(&Settings, bool, Shared) -> StartResult) {
         self.generation += 1;
-        let (generation, settings, muted) = (
-            self.generation,
-            self.settings.clone(),
-            self.mic_muted.clone(),
-        );
-        let game_running = self.game_watch.game_running();
+        let (generation, settings) = (self.generation, self.settings.clone());
+        let shared = Shared {
+            muted: self.mic_muted.clone(),
+            focus: self.focus.clone(),
+            driver: generation,
+        };
+        let game_running = self.is_game_running();
         let (sender, wake) = (self.sender.clone(), self.wake);
         std::thread::spawn(move || {
             use_com();
-            let result = start(&settings, game_running, muted).map(Box::new);
+            let result = start(&settings, game_running, shared).map(Box::new);
             let _ = sender.send(Event::Started(generation, result));
             post(wake);
         });
@@ -345,6 +378,9 @@ impl Engine {
         let Some((old, _)) = self.outgoing.take() else {
             return;
         };
+        if let Some(new) = &self.running {
+            self.focus.let_drive(new.driver);
+        }
         for error in old.recorder.stop() {
             log(&format!("while stopping on the chip left: {error}"));
         }
@@ -395,10 +431,42 @@ impl Engine {
         }
     }
 
-    /// The screens changed (resolution, a screen plugged in): start again on the new layout.
+    /// The screens changed (resolution, a screen plugged in). Looked at once they settle.
     pub fn screens_changed(&mut self, after: Duration) {
-        if !self.paused && !self.asleep {
+        if self.paused || self.asleep {
+            return;
+        }
+        if self.running.is_some() {
+            self.look_at_screens = Some(Instant::now() + after);
+        } else {
             self.restart_after(after);
+        }
+    }
+
+    /// Goes on with the recording if its screen is as it was, which it mostly is: a game in
+    /// full screen says that the screens changed each time the person leaves it or comes
+    /// back. Else starts again on the new layout, and what was recorded is lost.
+    fn follow_screens(&mut self, now: Instant) {
+        // The screen may be another one only until the person is back in the game.
+        let is_due = self.look_at_screens.is_some_and(|at| now >= at)
+            && !self.is_away()
+            && self.switching.is_none()
+            && self.outgoing.is_none();
+        if !is_due {
+            return;
+        }
+        self.look_at_screens = None;
+        let screens = detect::screens().unwrap_or_default();
+        let (Some(plan), Some(running)) = (&self.plan, &self.running) else {
+            return;
+        };
+        let refresh = plan.screen.unchanged_in(&screens);
+        match refresh.zip(detect::monitor(&plan.screen.device)) {
+            Some((refresh, monitor)) => {
+                log("the screen is as it was, so recording goes on");
+                running.recorder.reopen(monitor, refresh);
+            }
+            None => self.start(),
         }
     }
 
@@ -464,8 +532,11 @@ impl Engine {
             self.switch_failed("the other chip took too long to start");
         }
         self.finish_handover(now);
+        self.note_scene();
+        self.keep_while_waiting(now);
         self.forget_old_recording(now);
         self.delete_leftovers();
+        self.follow_screens(now);
         let check_disk = self
             .disk_checked
             .is_none_or(|at| now.duration_since(at) >= DISK_CHECK_EVERY);
@@ -477,11 +548,18 @@ impl Engine {
         }
         if let Some(running) = &mut self.running {
             if let Some(error) = running.recorder.errors().first() {
+                let changing = |at: Instant| now < at + SETTLE_AFTER_ERROR;
+                if self.look_at_screens.is_some_and(changing) {
+                    // No wonder while the screens change.
+                    log(&format!("starting again, as the screens change: {error}"));
+                    self.restart_after(SETTLE_AFTER_ERROR);
+                    return None;
+                }
                 let why = format!("Recording stopped: {error}");
                 return Some(self.problem(why));
             }
             let encoded = running.recorder.counters.encoded.load(Ordering::Relaxed);
-            if encoded != running.encoded {
+            if encoded != running.encoded || self.focus.has_reason_to_wait() {
                 running.encoded = encoded;
                 running.progress_at = now;
             } else if now - running.progress_at > STALLED_AFTER {
@@ -564,14 +642,14 @@ impl Engine {
             started.plan.size.0,
             started.plan.size.1
         ));
-        self.plan = Some(started.plan);
+        self.plan = Some(started.plan.clone());
         self.last_store = None;
         self.earlier.clear();
         self.saved_until = None;
         self.timeline.clear();
         self.front_seen = None;
         self.status = Status::Recording;
-        self.running = Some(Running::new(started.recorder, started.dir));
+        self.running = Some(Running::new(started));
     }
 
     /// The other chip is recording now. The recording on the chip being left goes on until
@@ -595,10 +673,10 @@ impl Engine {
             dir: old.dir.clone(),
             ended: None,
         });
-        let old_plan = self.plan.replace(started.plan);
+        let old_plan = self.plan.replace(started.plan.clone());
         self.outgoing = Some((old, old_plan));
         self.status = Status::Recording;
-        self.running = Some(Running::new(started.recorder, started.dir));
+        self.running = Some(Running::new(started));
     }
 
     /// Recording stays where it is. Each failure in a row doubles the wait before the next
@@ -624,13 +702,15 @@ impl Engine {
         let Some(new) = &self.running else {
             return self.end_handover();
         };
+        let is_waiting = self.focus.has_reason_to_wait();
         let failed = new.recorder.errors().into_iter().next().or_else(|| {
-            (!new.has_picture() && now - new.started > HANDOVER_LONGEST)
+            (!new.has_picture() && !is_waiting && now - new.started > HANDOVER_LONGEST)
                 .then(|| "it gave no picture".to_string())
         });
         match failed {
             Some(why) => self.undo_switch(&why),
-            None if new.has_picture() => {
+            // It has none to give while it waits for the game.
+            None if new.has_picture() || is_waiting => {
                 self.switch_failures = 0;
                 self.end_handover();
             }
@@ -664,6 +744,35 @@ impl Engine {
     /// next tick.
     fn delete_leftovers(&mut self) {
         self.leftovers.retain_mut(|leftover| !leftover.try_delete());
+    }
+
+    /// Notes when recording stays on the game, or waits for it, and why it can't be seen.
+    fn note_scene(&mut self) {
+        if let Some(why) = self.focus.take_trouble() {
+            log(&format!("the game's window can't be recorded: {why}"));
+        }
+        let scene = match (&self.running, self.is_away()) {
+            (Some(_), true) => self.focus.scene(),
+            _ => Scene::Screen,
+        };
+        if scene != std::mem::replace(&mut self.noted_scene, scene) {
+            log(match scene {
+                Scene::Screen => "recording the whole screen again",
+                Scene::GameBehind => "recording only the game, behind other programs",
+                Scene::Waiting => "recording waits, as the game can't be seen",
+            });
+        }
+    }
+
+    /// Time spent waiting for the game does not make what was recorded before any older.
+    fn keep_while_waiting(&mut self, now: Instant) {
+        let since = now - self.ticked.replace(now).unwrap_or(now);
+        if !self.focus.is_waiting() {
+            return;
+        }
+        for ended in self.earlier.iter_mut().filter_map(|e| e.ended.as_mut()) {
+            *ended += since;
+        }
     }
 
     /// Drops recording from before a move to the other chip once it is older than the
@@ -724,13 +833,13 @@ impl Engine {
 
     /// Moves recording to the game chip while a game runs, and back when it has ended.
     fn follow_game(&mut self, game: i64, desktop: i64, now: Instant) {
-        let wanted = if self.game_watch.game_running() {
+        let wanted = if self.is_game_running() {
             game
         } else {
             desktop
         };
         let on = self.plan.as_ref().map(|p| p.chip.id);
-        let moving = self.switching.is_some() || self.outgoing.is_some();
+        let moving = self.switching.is_some() || self.outgoing.is_some() || self.is_away();
         let allowed = self.no_switch_until.is_none_or(|until| now >= until);
         if on != Some(wanted) && !moving && allowed {
             self.switch_chip();
@@ -739,15 +848,86 @@ impl Engine {
 
     /// Adds what is in front now to the timeline; `None` is the desktop or this app.
     pub fn note_front(&mut self, app: Option<&detect::App>) {
-        if self.running.is_none() {
+        self.follow_game_in_front(app);
+        if self.running.is_none() || self.focus.is_waiting() {
             self.front_seen = None;
             return;
         }
         let now = Instant::now();
         let before = self.front_seen.replace(now).unwrap_or(now);
-        let front = app.map(|a| self.front(a));
+        let shown = self.shown_game().or_else(|| app.map(|a| self.front(a)));
+        let shown = shown.map(|front| (front.name.to_string(), front.game));
+        let front = shown
+            .as_ref()
+            .map(|(name, game)| Front { name, game: *game });
         let keep = Duration::from_secs(self.settings.replay_seconds().into());
         self.timeline.add(front, now - before, keep);
+    }
+
+    /// Stays on the game in front from now on, and lets go of one that has ended.
+    fn follow_game_in_front(&mut self, app: Option<&detect::App>) {
+        #[cfg(debug_assertions)]
+        let made_up = made_up_game();
+        #[cfg(debug_assertions)]
+        let app = made_up.as_ref().or(app);
+        let game = app.filter(|app| self.settings.stay_on_game && self.can_stay_on(app));
+        if let Some(app) = game {
+            self.game = Some(Game {
+                app: app.clone(),
+                gone: None,
+            });
+        } else if !self.settings.stay_on_game {
+            self.game = None;
+        } else if let Some(game) = &mut self.game {
+            if detect::window_exists(game.app.window) {
+                game.gone = None;
+            } else {
+                let gone = game.gone.get_or_insert_with(Instant::now);
+                if gone.elapsed() >= GAME_GONE_AFTER || !detect::is_running(game.app.process) {
+                    self.game = None;
+                }
+            }
+        }
+        self.focus.follow(self.game.as_ref().map(|game| Target {
+            window: game.app.window,
+            process: game.app.process,
+        }));
+    }
+
+    fn can_stay_on(&self, app: &detect::App) -> bool {
+        app.fullscreen
+            && !app.browser
+            && self.is_game(app)
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|plan| detect::is_on_screen(app.window, &plan.screen.device))
+    }
+
+    /// Also true for a game that has been behind others for a while, so does little work.
+    fn is_game_running(&self) -> bool {
+        self.game_watch.game_running() || self.game.is_some()
+    }
+
+    /// Whether another program is in front of the game that clips stay on.
+    fn is_away(&self) -> bool {
+        self.game.is_some() && self.focus.scene() != Scene::Screen
+    }
+
+    /// The game that is recorded although another program is in front.
+    fn shown_game(&self) -> Option<Front<'_>> {
+        let game = self.game.as_ref().filter(|_| self.is_away())?;
+        Some(Front {
+            name: &game.app.name,
+            game: true,
+        })
+    }
+
+    /// The game recording stays on while another program is in front, and whether it can be
+    /// seen; if not, recording waits.
+    pub fn staying_on(&self) -> Option<(&str, bool)> {
+        let name = self.shown_game()?.name;
+        Some((name, self.focus.scene() == Scene::GameBehind))
     }
 
     /// `app` as the timeline wants it.
@@ -785,8 +965,8 @@ impl Engine {
     /// Saves the last `seconds` as a clip in the background, but nothing that the clip before
     /// has already. It goes in the folder of the game most of it shows, or else of `front`,
     /// the program in front, if that is a game. The same program names the clip if the person
-    /// wants that.
-    pub fn save(&mut self, seconds: u32, front: Option<Front>) -> Result<(), NotSaved> {
+    /// wants that. Gives where the clip will be.
+    pub fn save(&mut self, seconds: u32, front: Option<Front>) -> Result<PathBuf, NotSaved> {
         let current = self
             .running
             .as_ref()
@@ -805,6 +985,11 @@ impl Engine {
         if until.is_some_and(|until| !has_news(before, until)) {
             return Err(NotSaved::NothingNew);
         }
+        let away = self.shown_game().map(|game| game.name.to_string());
+        let front = away
+            .as_deref()
+            .map(|name| Front { name, game: true })
+            .or(front);
         let subject = self.timeline.subject(front);
         let folder = self.folder_for(subject.filter(|s| s.game).map(|s| s.name));
         std::fs::create_dir_all(&folder)
@@ -827,14 +1012,33 @@ impl Engine {
         self.saved_until = until;
         let (sender, wake) = (self.sender.clone(), self.wake);
         let expect_sound = self.settings.system_sound || self.settings.mic;
+        let saved_as = path.clone();
         std::thread::spawn(move || {
             use_com();
             let result = save_clip(&stores, seconds, before, &path, expect_sound);
             let _ = sender.send(Event::Saved(path, result));
             post(wake);
         });
-        Ok(())
+        Ok(saved_as)
     }
+}
+
+/// For tests of a debug build: a window that counts as a game in front, whatever is in front.
+/// `DESKREPLAY_GAME` has its handle and its program's id.
+#[cfg(debug_assertions)]
+fn made_up_game() -> Option<detect::App> {
+    super::system::test_home()?;
+    let text = std::env::var("DESKREPLAY_GAME").ok()?;
+    let (window, process) = text.split_once(':')?;
+    let window = window.parse().ok()?;
+    detect::window_exists(window).then_some(detect::App {
+        name: "Made-up game".into(),
+        process: process.parse().ok()?,
+        fullscreen: true,
+        listed_game: true,
+        window,
+        browser: false,
+    })
 }
 
 fn post(wake: isize) {
@@ -885,7 +1089,15 @@ fn find_hardware() -> Result<(Vec<Chip>, Vec<Screen>, bool), String> {
     Ok((chips, screens, detect::wgc_supported()))
 }
 
-fn start_recording(settings: &Settings, game_running: bool, muted: Arc<AtomicBool>) -> StartResult {
+/// What the app can change while a recording runs.
+#[derive(Clone)]
+struct Shared {
+    muted: Arc<AtomicBool>,
+    focus: Arc<Focus>,
+    driver: u64,
+}
+
+fn start_recording(settings: &Settings, game_running: bool, shared: Shared) -> StartResult {
     let (chips, screens, wgc) = find_hardware()?;
     let auto_chips = choose(settings, &screens, &chips, wgc, game_running)?.auto_chips;
     let mut tried: Vec<(i64, Method)> = Vec::new();
@@ -902,7 +1114,7 @@ fn start_recording(settings: &Settings, game_running: bool, muted: Arc<AtomicBoo
             plan.why = "Auto's first choice could not record, so this chip does for now.".into();
         }
         tried.push((plan.chip.id, plan.method));
-        match start_plan(&attempt, plan.clone(), muted.clone()) {
+        match start_plan(&attempt, plan.clone(), shared.clone()) {
             Ok(started) => return Ok(started),
             Err(e) => errors.push(format!("{} with {:?}: {e}", plan.chip.name, plan.method)),
         }
@@ -912,13 +1124,13 @@ fn start_recording(settings: &Settings, game_running: bool, muted: Arc<AtomicBoo
 
 /// Starts recording on the chip Auto wants now, without trying other choices: if that
 /// fails, recording simply stays where it is.
-fn start_switch(settings: &Settings, game_running: bool, muted: Arc<AtomicBool>) -> StartResult {
+fn start_switch(settings: &Settings, game_running: bool, shared: Shared) -> StartResult {
     let (chips, screens, wgc) = find_hardware()?;
     let plan = choose(settings, &screens, &chips, wgc, game_running)?;
-    start_plan(settings, plan, muted)
+    start_plan(settings, plan, shared)
 }
 
-fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> StartResult {
+fn start_plan(settings: &Settings, plan: Plan, shared: Shared) -> StartResult {
     let monitor = detect::monitor(&plan.screen.device).ok_or("the screen is no longer there")?;
     let adapter = detect::adapter(plan.chip.id).map_err(|e| e.message())?;
     let gpu = Gpu::for_chip(adapter, monitor, plan.screen.size).map_err(|e| e.message())?;
@@ -949,16 +1161,19 @@ fn start_plan(settings: &Settings, plan: Plan, muted: Arc<AtomicBool>) -> StartR
                 system: percent(settings.system_volume),
                 mic: percent(settings.mic_volume),
             },
-            mic_muted: muted,
+            mic_muted: shared.muted,
         },
         pictures_in_flight: 4,
         keep: i64::from(settings.keep_minutes) * 60 * TICKS_PER_SECOND + KEEP_MARGIN,
         dir: dir.clone(),
         size: plan.size,
         show_cursor: settings.show_cursor,
+        focus: shared.focus,
+        driver: shared.driver,
     };
     let recorder = Recorder::start(&gpu, monitor, options)?;
     Ok(Started {
+        driver: shared.driver,
         recorder,
         plan,
         dir,

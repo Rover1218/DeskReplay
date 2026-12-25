@@ -63,6 +63,7 @@ pub fn save_badges(clips: &[ClipFile]) {
             "Clips do not get your voice now.",
         ),
         Message::new(Face::Problem, "Clip not saved", problem),
+        Message::saving(name),
     ];
     let of_clips = clips.iter().map(|c| {
         let seconds = c.seconds.unwrap_or_default();

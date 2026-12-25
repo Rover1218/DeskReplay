@@ -29,6 +29,18 @@ is no multiple of it. Desktop Duplication is there as a second way, for PCs wher
 works better; it has no mouse pointer, and Windows refuses it on laptops where a
 program is set to run on the faster chip.
 
+**Staying on the game.** While another program is in front of a full-screen game, the
+capture of the screen is closed and one of the game's own window is opened instead
+(`win/behind.rs`), also with Windows Graphics Capture and from outside the game. A
+minimized window has no pictures. Then nothing is recorded, no sound either, and
+`focus.rs` takes that time out: later pictures and sound go on the tape right after the
+earlier ones. The app's window and icon say that it waits. The game is let go of when its
+program ends or it has had no window for 10 seconds. Browsers never count as a game here.
+
+When Windows says that the screens changed, which games in full screen cause on every
+Alt+Tab, recording goes on if the recorded screen is still the same, and only its
+pictures are asked for again. Else it starts afresh, without the replay so far.
+
 **Video.** H.264 by the graphics chip, through Media Foundation. A full picture
 (keyframe) once a second and no B-frames, so that a clip can start at any second
 without encoding. The bitrate follows the picture's size, the frame rate and the
@@ -45,7 +57,8 @@ its length, time, kind and a checksum, so an end that was cut off is seen and le
 out. The oldest file goes when the replay is longer than asked for. Quitting
 deletes the buffer, and so does the next start after a crash.
 
-**Saving.** `clip.rs` finds the keyframe at or just before the wanted start, so a
+**Saving.** The badge comes at the key press and changes when the clip is there.
+`clip.rs` finds the keyframe at or just before the wanted start, so a
 clip can be up to a second longer, and `mp4.rs` writes the file under a temporary
 name and renames it when it is whole. Afterwards the app opens the clip the way a
 player would (`win/verify.rs`) and says so if something is wrong with it. Recording

@@ -87,9 +87,9 @@ slow USB stick.
 
 ![The badge at the top right of a game](docs/pictures/badge.png)
 
-Press **Ctrl+Shift+F10**. A small badge with a picture from the clip comes in at
-the top right, and goes by itself. Your game stays in front, and the badge isn't
-in any clip.
+Press **Ctrl+Shift+F10**. A small badge comes in at the top right at once, shows a
+picture from the clip when that is written, and goes by itself. Your game stays in
+front, and the badge isn't in any clip.
 
 Press it again and the new clip starts where the last one ended, so the same
 moment isn't saved twice.
@@ -106,6 +106,13 @@ DeskReplay; right-click it to save, pause or quit.
 
 ![DeskReplay's window with the saved clips](docs/pictures/home.png)
 
+**Alt+Tab doesn't spoil a clip.** While a game runs, clips show only the game: open
+your browser or a chat, and DeskReplay goes on recording the game behind it. If the
+game is minimized there is nothing to see of it, so recording waits and carries on
+when you are back; the time between isn't in the clip. Sound from other programs is
+recorded as before. To clip what you do beside a game, switch off **Stay on the game**
+on the **Video** page.
+
 Clips are ordinary MP4 files, named after the game and sorted into a folder for
 each game. Everything else goes in a folder called Desktop.
 
@@ -117,7 +124,7 @@ each game. Everything else goes in a folder called Desktop.
 | ![Hotkeys](docs/pictures/hotkeys.png) | ![Saving settings](docs/pictures/saving.png) |
 
 - **Video:** the screen, 720p to the screen's own resolution, 30 or 60 FPS,
-  quality, and with or without the mouse pointer.
+  quality, with or without the mouse pointer, and whether clips stay on the game.
 - **Sound:** what the PC plays, and your microphone if you switch it on, each
   with its own volume. **Reduce background noise** takes fans, hum and typing
   out of the microphone.

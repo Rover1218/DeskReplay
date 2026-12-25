@@ -18,7 +18,7 @@ This page says it in plain words.
 
 | What | What for | How long it is kept |
 |---|---|---|
-| The picture of the screen you chose, with everything on it | the replay | the last 1 to 20 minutes, as you set it; deleted when DeskReplay quits |
+| The picture of the screen you chose, with everything on it; while a game runs behind other programs, only the game, unless you switch that off | the replay | the last 1 to 20 minutes, as you set it; deleted when DeskReplay quits |
 | The sound your PC plays (can be switched off) | the sound of the replay | as above |
 | Your microphone, only if you switch it on; off at first | your voice in the replay | as above |
 | Your clips | they are what you wanted to keep | until you delete them |
